@@ -1,0 +1,11 @@
+import Link from 'next/link';
+export const metadata = { title: 'Developer platform', description: 'Build with the DefComm Calendar API and SDK.' };
+const scopes = ['calendar:read','calendar:write','events:read','events:write','availability:read','availability:write','webhooks:manage'];
+export default function DevelopersPage(){return <main className="dev-page"><nav className="marketing-nav"><Link href="/" className="brand"><span className="brand-mark">D</span> DefComm Calendar</Link><div><Link href="/calendar">Open calendar</Link><Link href="/login" className="button button-primary">Sign in</Link></div></nav><section className="dev-hero"><div className="eyebrow">DEVELOPER PLATFORM</div><h1>Calendar infrastructure<br/><span>for your product.</span></h1><p>Use the DefComm Calendar API to create calendars, schedule events, check availability and receive signed webhook events.</p><div className="hero-actions"><Link className="button button-primary" href="/login">Open developer console ↗</Link><a className="button button-outline" href="/openapi.yaml">OpenAPI specification</a></div></section><section className="dev-content"><div className="dev-card"><h2>Quick start</h2><p>Create an API key in your account, then use it only from your backend.</p><pre><code>{`import { CalendarClient } from "@defcomm/calendar-sdk";
+
+const calendar = new CalendarClient({
+  baseUrl: process.env.DEFCOMM_CALENDAR_API_URL,
+  token: process.env.DEFCOMM_CALENDAR_API_KEY,
+});
+
+const calendars = await calendar.listCalendars();`}</code></pre><div className="dev-warning">Never expose a secret <code>dc_live_...</code> API key in browser JavaScript or a public mobile bundle.</div></div><div className="dev-card"><h2>API scopes</h2><p>Grant each application only the permissions it needs.</p><div className="scope-list">{scopes.map(scope=><code key={scope}>{scope}</code>)}</div></div><div className="dev-card"><h2>Webhooks</h2><p>Subscribe to calendar and event changes. Each delivery is signed with HMAC-SHA256 and includes a unique delivery ID. Verify signatures against the exact raw request body and make your handler idempotent.</p><code className="inline-code">x-defcomm-signature: t=timestamp,v1=signature</code></div></section><footer className="dev-footer">© {new Date().getFullYear()} DefComm Calendar · API version v1</footer></main>}

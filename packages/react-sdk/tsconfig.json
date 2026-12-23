@@ -1,0 +1,1 @@
+{"compilerOptions":{"target":"ES2022","module":"NodeNext","moduleResolution":"NodeNext","declaration":true,"outDir":"dist","rootDir":"src","strict":true,"esModuleInterop":true,"allowSyntheticDefaultImports":true,"skipLibCheck":true,"jsx":"react-jsx","lib":["ES2022","DOM"]},"include":["src/**/*.ts","src/**/*.tsx"]}

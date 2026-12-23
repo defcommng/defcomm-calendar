@@ -1,0 +1,30 @@
+{
+  "name": "defcomm-calendar-platform",
+  "private": true,
+  "version": "0.2.0",
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "scripts": {
+    "dev": "node ./scripts/dc.mjs dev",
+    "dev:web": "pnpm --filter @defcomm/calendar-web dev",
+    "dev:api": "cd services/calendar-api && cargo run",
+    "dev:worker": "cd services/calendar-api && cargo run -- --worker",
+    "api:build": "cargo build --manifest-path services/calendar-api/Cargo.toml --release",
+    "api:test": "cargo test --manifest-path services/calendar-api/Cargo.toml",
+    "test": "node ./scripts/dc.mjs test",
+    "build": "node ./scripts/dc.mjs build",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "pnpm -r lint",
+    "dc": "node ./scripts/dc.mjs",
+    "lock": "node ./scripts/dc.mjs lock",
+    "doctor": "node ./scripts/dc.mjs doctor",
+    "dev:containers": "node ./scripts/dc.mjs up"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "tsx": "^4.20.6",
+    "@types/node": "^22.19.0"
+  }
+}

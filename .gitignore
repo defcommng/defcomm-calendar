@@ -1,0 +1,26 @@
+# Secrets and local environment
+*.env
+.env.*
+# !.env.example
+# !**/.env.example
+# !**/.env.local.example
+
+# Node / Next.js
+node_modules
+**/node_modules
+.next
+**/.next
+dist
+**/dist
+coverage
+**/*.tsbuildinfo
+
+# Rust
+/target
+**/target
+**/Cargo.lock.tmp
+
+# Local state and backups
+backups/
+*.log
+.DS_Store

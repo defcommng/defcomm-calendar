@@ -1,0 +1,66 @@
+# Temporary QA environment only. Render's free Postgres expires after 30 days,
+# free web services sleep, and free services do not support a dedicated worker.
+services:
+  - type: web
+    name: defcomm-calendar-api
+    region: frankfurt
+    runtime: docker
+    plan: free
+    dockerContext: .
+    dockerfilePath: ./services/calendar-api/Dockerfile
+    autoDeploy: false
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: API_HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: 10000
+      - key: DB_POOL_MAX
+        value: 12
+      - key: DATABASE_URL
+        fromDatabase:
+          name: defcomm-calendar-db
+          property: connectionString
+      - key: JWT_ACCESS_SECRET
+        sync: false
+      - key: WEBHOOK_ENCRYPTION_KEY
+        sync: false
+      - key: WEB_ORIGIN
+        sync: false
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAME_SITE
+        value: lax
+      - key: COOKIE_DOMAIN
+        value: ""
+      - key: RUN_WEBHOOK_WORKER
+        value: "true"
+      - key: RUST_LOG
+        value: defcomm_calendar_api=info,tower_http=info
+      - key: DEFCOMM_MEET_JOIN_BASE_URL
+        value: https://meet.defcomm.ng
+
+  - type: web
+    name: defcomm-calendar-web
+    region: frankfurt
+    runtime: node
+    plan: free
+    autoDeploy: false
+    buildCommand: npm install --global pnpm@12.21.0 && pnpm install --frozen-lockfile && pnpm --filter @defcomm/calendar-web build
+    startCommand: pnpm --filter @defcomm/calendar-web start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: 22.16.0
+      - key: NEXT_PUBLIC_API_URL
+        sync: false
+
+databases:
+  - name: defcomm-calendar-db
+    region: frankfurt
+    databaseName: defcomm_calendar
+    user: defcomm
+    plan: free
+    postgresMajorVersion: "18"

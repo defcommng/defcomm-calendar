@@ -1,0 +1,44 @@
+services:
+  calendar-api:
+    environment:
+      APP_ENV: production
+      COOKIE_SECURE: "true"
+      RUN_WEBHOOK_WORKER: "false"
+      WEB_ORIGIN: https://${WEB_DOMAIN:?Set WEB_DOMAIN in .env}
+      API_PORT: 4100
+      PORT: 4100
+  webhook-worker:
+    environment:
+      APP_ENV: production
+      COOKIE_SECURE: "true"
+      COOKIE_SAME_SITE: lax
+      WEB_ORIGIN: https://${WEB_DOMAIN:?Set WEB_DOMAIN in .env}
+  web:
+    build:
+      args:
+        NEXT_PUBLIC_API_URL: https://${API_DOMAIN:?Set API_DOMAIN in .env}
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      WEB_DOMAIN: ${WEB_DOMAIN:?Set WEB_DOMAIN in .env}
+      API_DOMAIN: ${API_DOMAIN:?Set API_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./infra/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      calendar-api:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  caddy_data:
+  caddy_config:

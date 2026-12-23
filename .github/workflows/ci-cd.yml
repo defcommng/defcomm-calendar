@@ -1,0 +1,158 @@
+name: DefComm Calendar CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Deployment target after validation
+        required: true
+        type: choice
+        default: render
+        options:
+          - render
+          - vps
+
+permissions:
+  contents: read
+
+concurrency:
+  group: defcomm-calendar-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate monorepo
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Require committed lockfiles
+        run: |
+          test -f pnpm-lock.yaml || { echo "Run ./dc lock and commit pnpm-lock.yaml"; exit 1; }
+          test -f services/calendar-api/Cargo.lock || { echo "Run ./dc lock and commit services/calendar-api/Cargo.lock"; exit 1; }
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.16.0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Rust check
+        run: cargo check --locked --manifest-path services/calendar-api/Cargo.toml
+
+      - name: Rust tests
+        run: cargo test --locked --manifest-path services/calendar-api/Cargo.toml
+
+      - name: Rust Clippy
+        run: cargo clippy --locked --manifest-path services/calendar-api/Cargo.toml --all-targets
+
+      - name: TypeScript lint and type checks
+        run: pnpm -r --if-present typecheck
+
+      - name: Build SDKs and web application
+        env:
+          NEXT_PUBLIC_API_URL: https://api.example.invalid
+        run: pnpm -r --if-present build
+
+      - name: Validate local and production Compose configurations
+        env:
+          POSTGRES_PASSWORD: ci-placeholder-only
+          JWT_ACCESS_SECRET: ci-placeholder-jwt-secret-should-not-be-used
+          WEBHOOK_ENCRYPTION_KEY: Y2ktcGxhY2Vob2xkZXktMzI=
+          WEB_DOMAIN: calendar.example.invalid
+          API_DOMAIN: api.calendar.example.invalid
+          APP_ENV: production
+          COOKIE_SECURE: 'true'
+          COOKIE_SAME_SITE: lax
+          WEB_ORIGIN: https://calendar.example.invalid
+          NEXT_PUBLIC_API_URL: https://api.calendar.example.invalid
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.local.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.production.yml config --quiet
+
+  deploy-render:
+    name: Deploy temporary Render QA environment
+    if: >-
+      needs.validate.result == 'success' &&
+      ((github.event_name == 'push') ||
+       (github.event_name == 'workflow_dispatch' && inputs.target == 'render'))
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Render API deployment
+        env:
+          DEPLOY_HOOK: ${{ secrets.RENDER_API_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -n "$DEPLOY_HOOK" ]; then
+            curl --fail --silent --show-error --request POST "$DEPLOY_HOOK"
+          else
+            echo "::notice::RENDER_API_DEPLOY_HOOK_URL is not configured; API deploy skipped."
+          fi
+
+      - name: Trigger Render web deployment
+        env:
+          DEPLOY_HOOK: ${{ secrets.RENDER_WEB_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -n "$DEPLOY_HOOK" ]; then
+            curl --fail --silent --show-error --request POST "$DEPLOY_HOOK"
+          else
+            echo "::notice::RENDER_WEB_DEPLOY_HOOK_URL is not configured; web deploy skipped."
+          fi
+
+  deploy-vps:
+    name: Deploy production VPS
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'vps' && github.ref == 'refs/heads/main'
+    needs: validate
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure SSH
+        env:
+          VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          test -n "$VPS_SSH_PRIVATE_KEY" || { echo "VPS_SSH_PRIVATE_KEY is required"; exit 1; }
+          test -n "$VPS_KNOWN_HOSTS" || { echo "VPS_KNOWN_HOSTS is required"; exit 1; }
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Pull release and deploy on VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_APP_DIR: ${{ secrets.VPS_APP_DIR }}
+        run: |
+          test -n "$VPS_HOST" && test -n "$VPS_USER" && test -n "$VPS_APP_DIR" || { echo "VPS_HOST, VPS_USER and VPS_APP_DIR are required"; exit 1; }
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes "$VPS_USER@$VPS_HOST" "bash -s -- '$VPS_APP_DIR'" <<'REMOTE'
+          set -euo pipefail
+          app_dir="$1"
+          cd "$app_dir"
+          git fetch origin main
+          git checkout main
+          git pull --ff-only origin main
+          ./dc deploy:vps
+          REMOTE

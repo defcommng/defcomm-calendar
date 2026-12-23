@@ -1,0 +1,34 @@
+name: Rust API checks
+
+on:
+  push:
+    paths:
+      - "services/calendar-api/**"
+      - "packages/database/migrations/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/rust-check.yml"
+  pull_request:
+    paths:
+      - "services/calendar-api/**"
+      - "packages/database/migrations/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/rust-check.yml"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --manifest-path services/calendar-api/Cargo.toml -- --check
+      - name: Check
+        run: cargo check --manifest-path services/calendar-api/Cargo.toml
+      - name: Test
+        run: cargo test --manifest-path services/calendar-api/Cargo.toml
+      - name: Clippy
+        run: cargo clippy --manifest-path services/calendar-api/Cargo.toml --all-targets

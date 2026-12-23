@@ -1,0 +1,9 @@
+{$API_DOMAIN} {
+    encode zstd gzip
+    reverse_proxy calendar-api:4100
+}
+
+{$WEB_DOMAIN} {
+    encode zstd gzip
+    reverse_proxy web:3000
+}

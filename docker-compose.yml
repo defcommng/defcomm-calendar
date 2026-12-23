@@ -1,0 +1,115 @@
+name: defcomm-calendar
+
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-defcomm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ./dc setup to generate POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-defcomm_calendar}
+      PGDATA: /var/lib/postgresql/18/docker
+    volumes:
+      - calendar_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-defcomm} -d ${POSTGRES_DB:-defcomm_calendar}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    security_opt:
+      - no-new-privileges:true
+
+  calendar-api:
+    build:
+      context: .
+      dockerfile: services/calendar-api/Dockerfile
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-defcomm}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-defcomm_calendar}
+      API_HOST: 0.0.0.0
+      API_PORT: 4100
+      PORT: 4100
+      DB_POOL_MAX: ${DB_POOL_MAX:-15}
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?Run ./dc setup to generate JWT_ACCESS_SECRET}
+      WEBHOOK_ENCRYPTION_KEY: ${WEBHOOK_ENCRYPTION_KEY:?Run ./dc setup to generate WEBHOOK_ENCRYPTION_KEY}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      COOKIE_SAME_SITE: ${COOKIE_SAME_SITE:-lax}
+      APP_ENV: ${APP_ENV:-development}
+      RUN_WEBHOOK_WORKER: ${RUN_WEBHOOK_WORKER:-false}
+      DEFCOMM_MEET_BASE_URL: ${DEFCOMM_MEET_BASE_URL:-}
+      DEFCOMM_MEET_MANAGEMENT_TOKEN: ${DEFCOMM_MEET_MANAGEMENT_TOKEN:-}
+      DEFCOMM_MEET_JOIN_BASE_URL: ${DEFCOMM_MEET_JOIN_BASE_URL:-https://meet.defcomm.ng}
+      RUST_LOG: ${RUST_LOG:-defcomm_calendar_api=info,tower_http=info}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4100/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+
+  webhook-worker:
+    build:
+      context: .
+      dockerfile: services/calendar-api/Dockerfile
+    command: ["--worker"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-defcomm}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-defcomm_calendar}
+      DB_POOL_MAX: ${DB_POOL_MAX:-15}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?Run ./dc setup to generate JWT_ACCESS_SECRET}
+      WEBHOOK_ENCRYPTION_KEY: ${WEBHOOK_ENCRYPTION_KEY:?Run ./dc setup to generate WEBHOOK_ENCRYPTION_KEY}
+      APP_ENV: ${APP_ENV:-development}
+      RUST_LOG: ${RUST_LOG:-defcomm_calendar_api=info,tower_http=info}
+    depends_on:
+      calendar-api:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4100}
+    restart: unless-stopped
+    init: true
+    cap_drop:
+      - ALL
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      HOSTNAME: 0.0.0.0
+    depends_on:
+      calendar-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  calendar_pgdata:

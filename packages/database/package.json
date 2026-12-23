@@ -1,0 +1,9 @@
+{
+  "name": "@defcomm/calendar-database",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./schema": "./migrations/0001_initial.sql"
+  }
+}

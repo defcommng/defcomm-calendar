@@ -1,0 +1,321 @@
+openapi: 3.1.0
+info:
+  title: DefComm Calendar API
+  version: 1.0.0
+  description: REST API for calendars, events, access sharing, free/busy availability, developer API keys and signed webhooks.
+servers:
+  - url: http://localhost:4100
+    description: Local development
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      security: []
+      summary: API health check
+      responses:
+        '200': { description: Service is healthy }
+  /v1/auth/register:
+    post:
+      security: []
+      summary: Create a user account and default calendar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterInput' }
+      responses:
+        '201': { description: Account created; session cookies are set }
+        '409': { description: Email already registered }
+  /v1/auth/login:
+    post:
+      security: []
+      summary: Sign in
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginInput' }
+      responses:
+        '200': { description: Signed in; access and refresh cookies are set }
+        '401': { description: Invalid credentials }
+  /v1/auth/refresh:
+    post:
+      security: []
+      summary: Rotate refresh session and refresh the HttpOnly access cookie
+      responses:
+        '200': { description: Session refreshed }
+        '401': { description: Refresh session expired }
+  /v1/auth/logout:
+    post:
+      security: []
+      summary: Revoke refresh session and clear cookies
+      responses:
+        '200': { description: Logged out }
+  /v1/auth/me:
+    get:
+      summary: Get current user
+      responses:
+        '200': { description: Current user }
+        '401': { description: Not authenticated }
+  /v1/calendars:
+    get:
+      summary: List calendars accessible to the current user
+      responses:
+        '200': { description: Calendar list }
+    post:
+      summary: Create a calendar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 120 }
+                description: { type: string }
+                timezone: { type: string, default: UTC }
+                color: { type: string, pattern: '^#[0-9a-fA-F]{6}$' }
+                visibility: { type: string, enum: [private, public] }
+      responses:
+        '201': { description: Calendar created }
+  /v1/calendars/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      summary: Get calendar details
+      responses:
+        '200': { description: Calendar details }
+        '404': { description: Not found }
+    patch:
+      summary: Update calendar
+      responses:
+        '200': { description: Calendar updated }
+    delete:
+      summary: Delete an owned calendar
+      responses:
+        '204': { description: Calendar deleted }
+  /v1/calendars/{id}/members:
+    get:
+      summary: List calendar members
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Members }
+    post:
+      summary: Add an existing DefComm Calendar user as editor or viewer
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+                role: { type: string, enum: [editor, viewer] }
+      responses:
+        '201': { description: Member added }
+  /v1/events:
+    get:
+      summary: List events across accessible calendars
+      parameters:
+        - in: query
+          name: calendarId
+          schema: { type: string, format: uuid }
+        - in: query
+          name: calendarIds
+          schema: { type: string, description: Comma-separated calendar UUIDs }
+        - in: query
+          name: from
+          schema: { type: string, format: date-time }
+        - in: query
+          name: to
+          schema: { type: string, format: date-time }
+      responses:
+        '200': { description: Events }
+    post:
+      summary: Create an event
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateEventInput' }
+      responses:
+        '201': { description: Event created }
+  /v1/events/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      summary: Get an event
+      responses:
+        '200': { description: Event details }
+    patch:
+      summary: Update an event
+      responses:
+        '200': { description: Event updated }
+    delete:
+      summary: Delete an event
+      responses:
+        '204': { description: Event deleted }
+  /v1/public/calendars/{id}:
+    get:
+      security: []
+      summary: Get a public calendar by ID
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Public calendar metadata }
+        '404': { description: Not found or calendar is not public }
+  /v1/public/calendars/{id}/events:
+    get:
+      security: []
+      summary: List public events on a public calendar
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: from
+          required: true
+          schema: { type: string, format: date-time }
+        - in: query
+          name: to
+          required: true
+          schema: { type: string, format: date-time }
+      responses:
+        '200': { description: Public events; attendees and private events are excluded }
+  /v1/freebusy:
+    post:
+      summary: Query busy intervals for one or more calendars
+      description: Returns overlapping confirmed or tentative events. This is not an automatic booking/conflict reservation lock.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [calendarIds, from, to]
+              properties:
+                calendarIds: { type: array, minItems: 1, maxItems: 100, items: { type: string, format: uuid } }
+                from: { type: string, format: date-time }
+                to: { type: string, format: date-time }
+      responses:
+        '200': { description: Busy intervals }
+  /v1/calendars/{id}/availability-rules:
+    get:
+      summary: List weekly availability rules
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Availability rules }
+    put:
+      summary: Replace weekly availability rules
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Saved availability rules }
+  /v1/developer/api-keys:
+    get:
+      summary: List API keys (secret values are never returned)
+      responses:
+        '200': { description: API key metadata }
+    post:
+      summary: Create an API key (secret returned once)
+      responses:
+        '201': { description: API key created; copy the secret immediately }
+  /v1/webhooks:
+    get:
+      summary: List webhook endpoints
+      responses:
+        '200': { description: Endpoints }
+    post:
+      summary: Register a webhook endpoint (signing secret returned once)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url, eventTypes]
+              properties:
+                url: { type: string, format: uri }
+                eventTypes: { type: array, items: { type: string } }
+      responses:
+        '201': { description: Endpoint registered; signing secret returned once }
+  /v1/webhooks/deliveries:
+    get:
+      summary: List recent webhook deliveries
+      responses:
+        '200': { description: Delivery history }
+  /v1/webhooks/deliveries/{id}/retry:
+    post:
+      summary: Retry a dead delivery
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Retry queued }
+        '409': { description: Delivery is not dead/retryable }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: User access JWT or scoped dc_live_ API key. Browser sessions use secure HTTP-only cookies.
+  schemas:
+    RegisterInput:
+      type: object
+      required: [name, email, password]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 100 }
+        email: { type: string, format: email }
+        password: { type: string, minLength: 10, maxLength: 128 }
+    LoginInput:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+    CreateEventInput:
+      type: object
+      required: [calendarId, title, startsAt, endsAt]
+      properties:
+        calendarId: { type: string, format: uuid }
+        title: { type: string, minLength: 1, maxLength: 250 }
+        description: { type: string }
+        location: { type: string }
+        startsAt: { type: string, format: date-time }
+        endsAt: { type: string, format: date-time }
+        timezone: { type: string, default: UTC }
+        allDay: { type: boolean, default: false }
+        recurrenceRule: { type: string, description: Stored RFC 5545 RRULE; recurrence expansion is not included in this initial release. }
+        attendees: { type: array, items: { type: object, required: [email], properties: { email: { type: string, format: email }, name: { type: string }, optional: { type: boolean } } } }
+        createMeetLink: { type: boolean, default: false }
