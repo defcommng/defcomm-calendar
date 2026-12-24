@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
+import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,6 +32,13 @@ function envValues() {
   if (!existsSync(ENV_FILE)) return {};
   return parseEnv(readFileSync(ENV_FILE, 'utf8'));
 }
+function encodeEnvValue(value) {
+  const raw = String(value);
+  // dotenv-compatible quoting is required for display names and other values
+  // containing spaces or comment characters (for example MAIL_FROM_NAME).
+  if (/\s|#/.test(raw)) return `"${raw.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
+  return raw;
+}
 function saveEnv(values) {
   const current = existsSync(ENV_FILE) ? readFileSync(ENV_FILE, 'utf8') : '';
   const lines = current.split(/\r?\n/);
@@ -39,14 +47,14 @@ function saveEnv(values) {
     const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/);
     if (!match || !(match[1] in values)) return line;
     updated.add(match[1]);
-    return `${match[1]}=${values[match[1]]}`;
+    return `${match[1]}=${encodeEnvValue(values[match[1]])}`;
   }).filter((line, index, array) => !(index === array.length - 1 && line === ''));
-  for (const [key, value] of Object.entries(values)) if (!updated.has(key)) output.push(`${key}=${value}`);
+  for (const [key, value] of Object.entries(values)) if (!updated.has(key)) output.push(`${key}=${encodeEnvValue(value)}`);
   writeFileSync(ENV_FILE, `${output.join('\n')}\n`, { mode: 0o600 });
   chmodSync(ENV_FILE, 0o600);
 }
 function run(command, args, options = {}) {
-  const result = spawnSync(command, args, { cwd: ROOT, stdio: 'inherit', env: options.env ?? process.env, shell: options.shell ?? IS_WINDOWS });
+  const result = spawnSync(command, args, { cwd: ROOT, stdio: 'inherit', env: options.env ?? process.env, shell: options.shell ?? (IS_WINDOWS && !path.isAbsolute(command)) });
   if (result.error) fail(`Could not run ${command}: ${result.error.message}`);
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
@@ -58,10 +66,10 @@ function pnpmCommand() {
   // Prefer the exact pinned version when installed globally. Corepack is optional.
   const direct = spawnSync('pnpm', ['--version'], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], shell: IS_WINDOWS });
   if (direct.status === 0 && direct.stdout.trim() === PNPM_VERSION) return { command: 'pnpm', prefix: [] };
-  if (has('corepack')) return { command: 'corepack', prefix: ['pnpm'] };
-  // npm ships with Node.js. This downloads the pinned pnpm into npm's cache without
-  // requiring a global install or Corepack enablement.
+  // npm ships with Node.js. Prefer this over Corepack because Windows Corepack
+  // shims can point at stale pnpm cache paths even when `corepack` is present.
   if (has('npm')) return { command: 'npm', prefix: ['exec', '--yes', `--package=pnpm@${PNPM_VERSION}`, '--', 'pnpm'] };
+  if (has('corepack')) return { command: 'corepack', prefix: ['pnpm'] };
   fail(`pnpm ${PNPM_VERSION} is unavailable. Install Node.js 22.16+ (including npm), or install pnpm ${PNPM_VERSION}. Corepack is optional.`);
 }
 function canRunPnpm() {
@@ -79,15 +87,82 @@ function hasDockerCompose() {
 function ensureSetup() {
   if (!existsSync(ENV_FILE)) fail('Missing .env. Run ./dc setup first.');
   const values = envValues();
-  for (const key of ['POSTGRES_PASSWORD', 'JWT_ACCESS_SECRET', 'WEBHOOK_ENCRYPTION_KEY']) {
+  for (const key of ['POSTGRES_PASSWORD', 'WEBHOOK_ENCRYPTION_KEY', 'SESSION_ENCRYPTION_KEY']) {
     if (!values[key] || values[key].includes('generated-by-dc-setup')) fail(`${key} is not configured. Run ./dc setup.`);
   }
 }
-function ensureLockfiles() {
-  const missing = [];
-  if (!existsSync(path.join(ROOT, 'pnpm-lock.yaml'))) missing.push('pnpm-lock.yaml');
-  if (!existsSync(path.join(ROOT, 'services/calendar-api/Cargo.lock'))) missing.push('services/calendar-api/Cargo.lock');
-  if (missing.length) fail(`Missing reproducible dependency lockfile(s): ${missing.join(', ')}. Run ./dc lock and commit the generated files before building or deploying.`);
+const CARGO_MANIFEST = 'services/calendar-api/Cargo.toml';
+const CARGO_LOCK = path.join(ROOT, 'services/calendar-api/Cargo.lock');
+
+function cargoMetadata({ locked = false } = {}) {
+  const args = ['metadata', '--format-version', '1', '--manifest-path', CARGO_MANIFEST];
+  if (locked) args.push('--locked');
+  return spawnSync('cargo', args, {
+    cwd: ROOT,
+    encoding: 'utf8',
+    stdio: ['ignore', 'ignore', 'pipe'],
+    shell: IS_WINDOWS,
+  });
+}
+
+function ensureCargoLockfileCurrent({ repair = false } = {}) {
+  if (!has('cargo')) fail('Cargo is required to validate the Rust dependency lockfile. Install the pinned Rust toolchain first.');
+
+  const current = existsSync(CARGO_LOCK) ? cargoMetadata({ locked: true }) : null;
+  if (current?.status === 0) return;
+
+  const reason = current?.stderr || 'Cargo.lock is missing.';
+  const lockMismatch = !current || /cannot update the lock file|lock file .* because --locked|lockfile.*(needs?|must).*update/i.test(reason);
+  if (!lockMismatch) {
+    fail(`Cargo could not validate dependency resolution.
+${reason.trim()}`);
+  }
+  if (!repair) {
+    fail(`Rust dependencies changed and Cargo.lock is not synchronized. Run ./dc lock, review services/calendar-api/Cargo.lock, and commit it.
+${reason.trim()}`);
+  }
+
+  log('Cargo.toml and Cargo.lock are out of sync. Refreshing the lockfile with Cargo while preserving compatible existing resolutions...');
+  // `cargo metadata` without --locked lets Cargo perform the minimal required
+  // lockfile update. `cargo generate-lockfile` would unnecessarily re-resolve
+  // every compatible dependency to the newest available version.
+  const refreshed = cargoMetadata({ locked: false });
+  if (refreshed.status !== 0) {
+    fail(`Could not refresh Cargo.lock. Check crates.io connectivity and try ./dc lock.
+${refreshed.stderr?.trim() || 'Cargo metadata failed.'}`);
+  }
+  const verified = cargoMetadata({ locked: true });
+  if (verified.status !== 0) {
+    fail(`Cargo.lock is still out of sync after refresh. Run ./dc lock and inspect the Cargo output.
+${verified.stderr?.trim() || 'Cargo metadata validation failed.'}`);
+  }
+  log('Cargo.lock refreshed successfully. Review and commit services/calendar-api/Cargo.lock with the manifest changes.');
+}
+
+function ensureLockfiles({ repairCargo = false } = {}) {
+  if (!existsSync(path.join(ROOT, 'pnpm-lock.yaml'))) {
+    fail('Missing pnpm-lock.yaml. Run ./dc lock and commit the generated workspace lockfile.');
+  }
+  ensureCargoLockfileCurrent({ repair: repairCargo });
+}
+function localDatabaseUrl(values) {
+  // The local Docker database is published on 5433 by default because 5432
+  // is commonly occupied/reserved on Windows. Do not reuse a stale 5432 URL
+  // generated by an earlier setup run.
+  const user = values.POSTGRES_USER || 'defcomm';
+  const password = values.POSTGRES_PASSWORD;
+  const database = values.POSTGRES_DB || 'defcomm_calendar';
+  const port = values.LOCAL_DB_PORT || '5433';
+  const parsedPort = Number(port);
+  if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+    fail('LOCAL_DB_PORT must be a valid TCP port between 1 and 65535.');
+  }
+  const url = new URL('postgres://localhost');
+  url.username = user;
+  url.password = password;
+  url.port = String(parsedPort);
+  url.pathname = `/${database}`;
+  return url.toString();
 }
 function dockerCompose(mode, args, env = process.env) {
   const files = mode === 'production' ? PROD_COMPOSE : mode === 'base' ? BASE_COMPOSE : LOCAL_COMPOSE;
@@ -108,6 +183,7 @@ Usage: ./dc <command> [arguments]
   doctor             Check local tools, configuration and lockfiles
   lock               Generate pnpm and Cargo lockfiles (network required)
   install            Install locked JavaScript and Rust dependencies
+  typecheck          Typecheck web and SDK packages in dependency order
   dev                Start local Postgres, Rust API, worker and Next.js with hot reload
   up                 Build and start the complete local Docker stack
   down               Stop the local Docker stack (keeps database volume)
@@ -156,6 +232,16 @@ async function backupDatabase(mode) {
   ]).catch(error => fail(`Backup failed: ${error.message}`));
   if (results[0] !== 0 || results[1] !== 0) fail(`Backup failed. ${dumpError} ${gzipError}`);
   log(`Backup created: ${path.relative(ROOT, output)}`);
+}
+
+async function assertPortAvailable(port, label) {
+  await new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', error => {
+      reject(new Error(`${label} port ${port} is unavailable (${error.code || error.message}). Stop any previous DefComm Calendar process or change the corresponding local port.`));
+    });
+    server.listen(port, '127.0.0.1', () => server.close(resolve));
+  }).catch(error => fail(error.message));
 }
 
 async function waitForLocalDatabase(timeoutMs = 90_000) {
@@ -218,6 +304,7 @@ async function deployVps() {
     if (!values[key] || values[key].includes('example.com') || !values[key].includes('.')) fail(`${key} must be set to a real DNS name in .env before deployment.`);
   }
   if (values.WEB_DOMAIN === values.API_DOMAIN) fail('WEB_DOMAIN and API_DOMAIN must be different hostnames.');
+  if (String(values.MAIL_ENABLED).toLowerCase() !== 'true' || !values.RESEND_API_KEY) fail('Production deployment requires MAIL_ENABLED=true and RESEND_API_KEY. Use a Resend sending-only API key restricted to your verified sender domain.');
   if (!has('docker')) fail('Docker is required. Install Docker Engine and the Compose v2 plugin first.');
   const deployEnv = {
     ...process.env,
@@ -226,6 +313,7 @@ async function deployVps() {
     COOKIE_SECURE: 'true',
     COOKIE_SAME_SITE: 'lax',
     WEB_ORIGIN: `https://${values.WEB_DOMAIN}`,
+    CALENDAR_WEB_BASE_URL: `https://${values.WEB_DOMAIN}`,
     NEXT_PUBLIC_API_URL: `https://${values.API_DOMAIN}`,
     RUN_WEBHOOK_WORKER: 'false',
   };
@@ -251,9 +339,9 @@ async function main() {
     case 'bootstrap': {
       // Re-enter setup so placeholder values are replaced while existing secrets are preserved.
       run(process.execPath, [path.join(ROOT, 'scripts/dc.mjs'), 'setup']);
-      if (!existsSync(path.join(ROOT, 'pnpm-lock.yaml')) || !existsSync(path.join(ROOT, 'services/calendar-api/Cargo.lock'))) {
-        run(process.execPath, [path.join(ROOT, 'scripts/dc.mjs'), 'lock']);
-      }
+      const pnpmLockMissing = !existsSync(path.join(ROOT, 'pnpm-lock.yaml'));
+      if (pnpmLockMissing) run(process.execPath, [path.join(ROOT, 'scripts/dc.mjs'), 'lock']);
+      else ensureCargoLockfileCurrent({ repair: true });
       run(process.execPath, [path.join(ROOT, 'scripts/dc.mjs'), 'install']);
       run(process.execPath, [path.join(ROOT, 'scripts/dc.mjs'), 'doctor']);
       return;
@@ -261,11 +349,17 @@ async function main() {
     case 'setup': {
       if (!existsSync(path.join(ROOT, '.env.example'))) fail('.env.example is missing.');
       if (!existsSync(ENV_FILE)) writeFileSync(ENV_FILE, readFileSync(path.join(ROOT, '.env.example')), { mode: 0o600 });
+      const templateValues = parseEnv(readFileSync(path.join(ROOT, '.env.example'), 'utf8'));
       const values = envValues();
+      // Add newly introduced defaults to existing .env files, but never replace
+      // a user-supplied value or secret while upgrading this repository.
+      for (const [key, value] of Object.entries(templateValues)) {
+        if (!(key in values)) values[key] = value;
+      }
       const generated = {
         POSTGRES_PASSWORD: randomBytes(32).toString('hex'),
-        JWT_ACCESS_SECRET: randomBytes(32).toString('hex'),
         WEBHOOK_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
+        SESSION_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
       };
       for (const [key, value] of Object.entries(generated)) {
         if (!values[key] || values[key].includes('generated-by-dc-setup')) values[key] = value;
@@ -273,7 +367,7 @@ async function main() {
       const user = values.POSTGRES_USER || 'defcomm';
       const db = values.POSTGRES_DB || 'defcomm_calendar';
       if (!values.DATABASE_URL || values.DATABASE_URL.includes('generated-by-dc-setup')) {
-        values.DATABASE_URL = `postgres://${user}:${values.POSTGRES_PASSWORD}@localhost:5432/${db}`;
+        values.DATABASE_URL = `postgres://${user}:${values.POSTGRES_PASSWORD}@localhost:${values.LOCAL_DB_PORT || '5433'}/${db}`;
       }
       saveEnv(values);
       log('Local .env created/updated with cryptographically random secrets. Existing non-placeholder secrets were preserved.');
@@ -281,15 +375,18 @@ async function main() {
       return;
     }
     case 'doctor': {
+      const cargoAvailable = has('cargo');
+      const cargoLockExists = existsSync(CARGO_LOCK);
+      const cargoLockCurrent = cargoAvailable && cargoLockExists && cargoMetadata({ locked: true }).status === 0;
       const checks = [
         ['Node.js 22.16+', (() => { const [major, minor] = process.versions.node.split('.').map(Number); return major > 22 || (major === 22 && minor >= 16); })()],
         ['Docker CLI', has('docker')],
         ['Docker Compose v2', hasDockerCompose()],
-        ['Cargo', has('cargo')],
+        ['Cargo', cargoAvailable],
         [`pnpm ${PNPM_VERSION} (direct, Corepack or npm fallback)`, canRunPnpm()],
         ['.env configured', existsSync(ENV_FILE)],
         ['pnpm lockfile', existsSync(path.join(ROOT, 'pnpm-lock.yaml'))],
-        ['Cargo lockfile', existsSync(path.join(ROOT, 'services/calendar-api/Cargo.lock'))],
+        ['Cargo lockfile synchronized with Cargo.toml', cargoLockCurrent],
       ];
       let failed = false;
       for (const [label, okay] of checks) {
@@ -297,7 +394,7 @@ async function main() {
         if (!okay && ['Node.js 22.16+'].includes(label)) failed = true;
       }
       if (!existsSync(ENV_FILE)) log('Next step: ./dc setup');
-      if (!existsSync(path.join(ROOT, 'pnpm-lock.yaml')) || !existsSync(path.join(ROOT, 'services/calendar-api/Cargo.lock'))) log('Next step: ./dc lock (requires npm/crates.io registry access and Cargo).');
+      if (!existsSync(path.join(ROOT, 'pnpm-lock.yaml')) || !cargoLockCurrent) log('Next step: ./dc lock (requires npm/crates.io registry access and Cargo). Local ./dc dev and ./dc test can also refresh a stale Cargo.lock automatically.');
       if (failed) process.exit(1);
       return;
     }
@@ -305,31 +402,71 @@ async function main() {
       log('Generating pnpm lockfile...');
       runPnpm(['install', '--lockfile-only']);
       log('Generating Cargo lockfile...');
-      run('cargo', ['generate-lockfile', '--manifest-path', 'services/calendar-api/Cargo.toml']);
-      log('Lockfiles generated. Commit pnpm-lock.yaml and services/calendar-api/Cargo.lock.');
+      const cargoLock = cargoMetadata({ locked: false });
+      if (cargoLock.status !== 0) fail(`Cargo could not resolve dependencies. Check crates.io connectivity.\n${cargoLock.stderr?.trim() || ''}`);
+      ensureCargoLockfileCurrent({ repair: false });
+      log('Lockfiles generated and validated. Commit pnpm-lock.yaml and services/calendar-api/Cargo.lock.');
       return;
     }
     case 'install': {
-      ensureLockfiles();
+      ensureLockfiles({ repairCargo: true });
       runPnpm(['install', '--frozen-lockfile']);
       run('cargo', ['fetch', '--locked', '--manifest-path', 'services/calendar-api/Cargo.toml']);
       return;
     }
     case 'dev': {
       ensureSetup();
-      ensureLockfiles();
-      if (!has('docker') || !has('cargo') || !canRunPnpm()) fail('Local dev requires Docker, Cargo and pnpm (Corepack is optional). Run ./dc doctor.');
+      ensureLockfiles({ repairCargo: true });
+      if (!has('docker') || !has('cargo')) fail('Local dev requires Docker and Cargo. Run ./dc doctor.');
+
+      // A previous interrupted pnpm install can leave Next present without its
+      // peer/runtime packages linked. Repair the workspace once before launch.
+      const webDir = path.join(ROOT, 'apps', 'web');
+      const nextCli = path.join(webDir, 'node_modules', 'next', 'dist', 'bin', 'next');
+      const missingWebPackages = [
+        ['Next.js', path.join(webDir, 'node_modules', 'next', 'package.json')],
+        ['React', path.join(webDir, 'node_modules', 'react', 'package.json')],
+        ['React DOM', path.join(webDir, 'node_modules', 'react-dom', 'package.json')],
+      ].filter(([, packageJson]) => !existsSync(packageJson)).map(([name]) => name);
+      if (missingWebPackages.length) {
+        log(`Web dependencies are incomplete (${missingWebPackages.join(', ')}). Installing the locked workspace dependencies...`);
+        runPnpm(['install', '--frozen-lockfile']);
+      }
+      if (!existsSync(nextCli)
+        || !existsSync(path.join(webDir, 'node_modules', 'react', 'package.json'))
+        || !existsSync(path.join(webDir, 'node_modules', 'react-dom', 'package.json'))) {
+        fail('Next.js, React or React DOM is still missing after installation. Run ./dc install and inspect the pnpm output.');
+      }
+
+      const values = envValues();
+      const databaseUrl = localDatabaseUrl(values);
+      await assertPortAvailable(4100, 'Calendar API');
+      await assertPortAvailable(3000, 'Calendar web');
       dockerCompose('local', ['up', '-d', 'db']);
       await waitForLocalDatabase();
-      const values = envValues();
-      const common = { ...process.env, ...values, APP_ENV: 'development', API_HOST: '0.0.0.0', API_PORT: '4100', DATABASE_URL: values.DATABASE_URL, WEB_ORIGIN: 'http://localhost:3000', COOKIE_SECURE: 'false' };
-      const processes = [];
-      const launch = (name, cmd, cmdArgs, env) => {
-        const child = spawn(cmd, cmdArgs, { cwd: ROOT, env, stdio: 'inherit', shell: IS_WINDOWS });
-        child.on('error', error => { console.error(`[${name}] ${error.message}`); shutdown(1); });
-        child.on('exit', (code, signal) => { if (!stopping) shutdown(code === 0 && !signal ? 0 : (code ?? 1)); });
-        processes.push(child);
+      const common = {
+        ...process.env,
+        ...values,
+        APP_ENV: 'development',
+        API_HOST: '0.0.0.0',
+        API_PORT: '4100',
+        DATABASE_URL: databaseUrl,
+        WEB_ORIGIN: 'http://localhost:3000',
+        COOKIE_SECURE: 'false',
       };
+      log(`Using local PostgreSQL at 127.0.0.1:${values.LOCAL_DB_PORT || '5433'} (container port 5432).`);
+
+      // Compile the shared Rust binary once. Running `cargo run` separately for
+      // API and worker caused competing Cargo build locks on Windows and repeated
+      // compilation. The API applies migrations; the worker starts only after
+      // the API health check succeeds.
+      log('Building Calendar API and worker once...');
+      run('cargo', ['build', '--locked', '--manifest-path', 'services/calendar-api/Cargo.toml']);
+      const binaryName = process.platform === 'win32' ? 'calendar-api.exe' : 'calendar-api';
+      const serverBinary = path.join(ROOT, 'services', 'calendar-api', 'target', 'debug', binaryName);
+      if (!existsSync(serverBinary)) fail(`Rust executable was not created at ${serverBinary}.`);
+
+      const processes = [];
       let stopping = false;
       const shutdown = code => {
         if (stopping) return;
@@ -338,19 +475,48 @@ async function main() {
         process.exitCode = code;
         setTimeout(() => process.exit(code), 1500).unref();
       };
+      const launch = (name, cmd, cmdArgs, env, cwd = ROOT) => {
+        const child = spawn(cmd, cmdArgs, {
+          cwd,
+          env,
+          stdio: 'inherit',
+          // Absolute executable paths (node.exe or calendar-api.exe) must not
+          // pass through cmd.exe, which breaks paths containing Program Files.
+          shell: IS_WINDOWS && !path.isAbsolute(cmd),
+        });
+        child.on('error', error => { console.error(`[${name}] ${error.message}`); shutdown(1); });
+        child.on('exit', (code, signal) => {
+          if (!stopping) shutdown(code === 0 && !signal ? 0 : (code ?? 1));
+        });
+        processes.push(child);
+      };
       process.on('SIGINT', () => shutdown(0));
       process.on('SIGTERM', () => shutdown(0));
-      launch('api', 'cargo', ['run', '--locked', '--manifest-path', 'services/calendar-api/Cargo.toml'], common);
-      await waitForHttp('http://127.0.0.1:4100/health', 'Local Calendar API', 90_000);
-      launch('worker', 'cargo', ['run', '--locked', '--manifest-path', 'services/calendar-api/Cargo.toml', '--', '--worker'], common);
-      const pm = pnpmCommand();
-      launch('web', pm.command, [...pm.prefix, '--filter', '@defcomm/calendar-web', 'dev'], { ...common, NEXT_PUBLIC_API_URL: 'http://localhost:4100' });
+
+      launch('api', serverBinary, [], common);
+      try {
+        await waitForHttp('http://127.0.0.1:4100/health', 'Local Calendar API', 90_000);
+      } catch (error) {
+        shutdown(1);
+        throw error;
+      }
+      launch('worker', serverBinary, ['--worker'], common);
+      // Next resolves React/React DOM relative to its project working directory.
+      // Starting the CLI from the monorepo root made it miss apps/web dependencies.
+      launch('web', process.execPath, [nextCli, 'dev', '-p', '3000'], {
+        ...common,
+        NEXT_PUBLIC_API_URL: 'http://localhost:4100',
+      }, webDir);
       log('Local development is running. Web: http://localhost:3000 · API: http://localhost:4100');
-      await new Promise(resolve => { const timer = setInterval(() => { if (stopping) { clearInterval(timer); resolve(); } }, 250); });
+      await new Promise(resolve => {
+        const timer = setInterval(() => {
+          if (stopping) { clearInterval(timer); resolve(); }
+        }, 250);
+      });
       return;
     }
     case 'up': {
-      ensureSetup(); ensureLockfiles();
+      ensureSetup(); ensureLockfiles({ repairCargo: true });
       dockerCompose('local', ['up', '-d', '--build']);
       log('Local Docker stack started. Web: http://localhost:3000 · API: http://localhost:4100');
       return;
@@ -366,18 +532,34 @@ async function main() {
     }
     case 'logs': dockerCompose('local', ['logs', '-f', '--tail=100', ...args]); return;
     case 'logs:prod': dockerCompose('production', ['logs', '-f', '--tail=100', ...args]); return;
+    case 'typecheck': {
+      ensureLockfiles({ repairCargo: true });
+      const diagnosticEnv = { ...process.env, CI: 'true' };
+      log('Typechecking the web application (full compiler diagnostics enabled)...');
+      runPnpm(['--filter', '@defcomm/calendar-web', 'typecheck'], { env: diagnosticEnv });
+      log('Typechecking the core TypeScript SDK...');
+      runPnpm(['--filter', '@defcomm/calendar-sdk', 'typecheck'], { env: diagnosticEnv });
+      log('Typechecking the React SDK (its core SDK dependency is built first)...');
+      runPnpm(['--filter', '@defcomm/calendar-react', 'typecheck'], { env: diagnosticEnv });
+      log('All workspace TypeScript checks passed.');
+      return;
+    }
     case 'test': {
-      ensureLockfiles();
+      ensureLockfiles({ repairCargo: true });
       run('cargo', ['check', '--locked', '--manifest-path', 'services/calendar-api/Cargo.toml']);
       run('cargo', ['clippy', '--locked', '--manifest-path', 'services/calendar-api/Cargo.toml', '--all-targets']);
       run('cargo', ['test', '--locked', '--manifest-path', 'services/calendar-api/Cargo.toml']);
-      runPnpm(['-r', '--if-present', 'typecheck']);
-      runPnpm(['-r', '--if-present', 'build']);
+      run(process.execPath, [path.join(ROOT, 'scripts/dc.mjs'), 'typecheck']);
+      runPnpm(['--filter', '@defcomm/calendar-sdk', 'build']);
+      runPnpm(['--filter', '@defcomm/calendar-react', 'build']);
+      runPnpm(['--filter', '@defcomm/calendar-web', 'build']);
       return;
     }
     case 'build': {
-      ensureLockfiles();
-      runPnpm(['-r', '--if-present', 'build']);
+      ensureLockfiles({ repairCargo: true });
+      runPnpm(['--filter', '@defcomm/calendar-sdk', 'build']);
+      runPnpm(['--filter', '@defcomm/calendar-react', 'build']);
+      runPnpm(['--filter', '@defcomm/calendar-web', 'build']);
       run('cargo', ['build', '--locked', '--release', '--manifest-path', 'services/calendar-api/Cargo.toml']);
       return;
     }

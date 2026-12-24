@@ -23,7 +23,7 @@ services:
         fromDatabase:
           name: defcomm-calendar-db
           property: connectionString
-      - key: JWT_ACCESS_SECRET
+      - key: SESSION_ENCRYPTION_KEY
         sync: false
       - key: WEBHOOK_ENCRYPTION_KEY
         sync: false
@@ -39,8 +39,29 @@ services:
         value: "true"
       - key: RUST_LOG
         value: defcomm_calendar_api=info,tower_http=info
+      - key: DEFCOMM_IDENTITY_BASE_URL
+        value: https://backend.defcomm.ng/api
+      - key: DEFCOMM_IDENTITY_PROFILE_URL
+        value: https://backend.defcomm.ng/api/user/profile
+      - key: DEFCOMM_MEET_BASE_URL
+        value: https://meetingsdk.defcomm.ng/api
       - key: DEFCOMM_MEET_JOIN_BASE_URL
         value: https://meet.defcomm.ng
+      # Avoid creating real production Meeting rooms during temporary Render QA.
+      - key: MEETING_CREATION_ENABLED
+        value: "false"
+      - key: CALENDAR_WEB_BASE_URL
+        sync: false
+      - key: MAIL_ENABLED
+        value: "true"
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_WEBHOOK_SECRET
+        sync: false
+      - key: MAIL_FROM_EMAIL
+        value: meetingsdk@defcomm.ng
+      - key: MAIL_FROM_NAME
+        value: DefComm Calendar
 
   - type: web
     name: defcomm-calendar-web

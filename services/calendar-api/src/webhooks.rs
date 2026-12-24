@@ -44,7 +44,7 @@ pub fn validate_webhook_url(raw: &str, production: bool) -> Result<String, ApiEr
     }
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let local = !production && matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
-    if (url.scheme() != "https" && !(local && url.scheme() == "http")) {
+    if url.scheme() != "https" && !(local && url.scheme() == "http") {
         return Err(ApiError::bad(
             "Webhook URLs must use HTTPS",
             "INVALID_WEBHOOK_URL",
@@ -110,16 +110,23 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn webhook_client(endpoint_url: &str, allow_localhost: bool) -> Result<reqwest::Client, String> {
+async fn webhook_client(
+    endpoint_url: &str,
+    allow_localhost: bool,
+) -> Result<reqwest::Client, String> {
     let url = Url::parse(endpoint_url).map_err(|_| "Stored webhook URL is invalid".to_string())?;
-    let host = url.host_str().ok_or_else(|| "Webhook URL has no host".to_string())?;
-    let port = url.port_or_known_default().ok_or_else(|| "Webhook URL has no port".to_string())?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "Webhook URL has no host".to_string())?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "Webhook URL has no port".to_string())?;
     let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|error| format!("Webhook DNS lookup failed: {error}"))?
         .collect();
-    let local_development_target = allow_localhost
-        && matches!(host, "localhost" | "127.0.0.1" | "::1");
+    let local_development_target =
+        allow_localhost && matches!(host, "localhost" | "127.0.0.1" | "::1");
     if addresses.is_empty()
         || addresses.iter().any(|address| {
             is_non_public_ip(address.ip())
@@ -237,21 +244,22 @@ async fn deliver_one(state: &AppState, row: DeliveryRow) {
         Ok(v) => v,
         Err(_) => return,
     };
-    let response: Result<reqwest::Response, String> = match webhook_client(&row.endpoint_url, state.config.environment != "production").await {
-        Ok(client) => client
-            .post(&row.endpoint_url)
-            .header("content-type", "application/json")
-            .header("x-defcomm-event", &row.event_type)
-            .header("x-defcomm-delivery", row.id.to_string())
-            .header("idempotency-key", row.id.to_string())
-            .header("user-agent", "DefComm-Calendar-Webhooks/0.3")
-            .header("x-defcomm-signature", format!("t={timestamp},v1={sig}"))
-            .body(body)
-            .send()
-            .await
-            .map_err(|error| error.to_string()),
-        Err(error) => Err(error),
-    };
+    let response: Result<reqwest::Response, String> =
+        match webhook_client(&row.endpoint_url, state.config.environment != "production").await {
+            Ok(client) => client
+                .post(&row.endpoint_url)
+                .header("content-type", "application/json")
+                .header("x-defcomm-event", &row.event_type)
+                .header("x-defcomm-delivery", row.id.to_string())
+                .header("idempotency-key", row.id.to_string())
+                .header("user-agent", "DefComm-Calendar-Webhooks/0.3")
+                .header("x-defcomm-signature", format!("t={timestamp},v1={sig}"))
+                .body(body)
+                .send()
+                .await
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error),
+        };
 
     match response {
         Ok(response) if response.status().is_success() => {
@@ -355,7 +363,20 @@ mod webhook_ip_tests {
 
     #[test]
     fn blocks_private_and_reserved_addresses() {
-        for address in ["10.0.0.1", "172.16.0.1", "192.168.1.1", "127.0.0.1", "169.254.1.2", "100.64.0.1", "198.18.0.1", "224.0.0.1", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1"] {
+        for address in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "169.254.1.2",
+            "100.64.0.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
             let ip = address.parse::<IpAddr>().expect("valid test IP");
             assert!(is_non_public_ip(ip), "{address} should be blocked");
         }

@@ -1,54 +1,41 @@
-# Quick start
+# DefComm Calendar quickstart
 
-## Requirements
+## Prerequisites
 
-- Rust 1.100 or newer and Cargo.
-- PostgreSQL 18, or Docker Compose.
-- Node.js 22.16+ and pnpm 12+ for the Next.js client.
+- Node.js 22.16 or newer and npm
+- pnpm 12.21.0 (the `./dc` command can bootstrap it without Corepack)
+- Rust toolchain from `rust-toolchain.toml`
+- Docker Engine/Desktop with Compose v2
+- Registry access for npm and crates.io on first bootstrap
 
-## Docker (recommended)
-
-```bash
-cp .env.example .env
-openssl rand -hex 32       # paste into JWT_ACCESS_SECRET
-openssl rand -base64 32    # paste into WEBHOOK_ENCRYPTION_KEY
-# Set POSTGRES_PASSWORD to a strong password.
-docker compose up --build
-```
-
-This starts PostgreSQL, the Rust API, the webhook worker, and the Next.js web app together.
-
-## Open the app and API
-
-Web: `http://localhost:3000`
-
-API: `http://localhost:4100`
-
-Health check: `http://localhost:4100/health`
-
-Set `NEXT_PUBLIC_API_URL` in `.env` if the browser should use an API address other than `http://localhost:4100`.
-
-## Run automated checks
+## Start locally
 
 ```bash
-pnpm install
-pnpm test
+./dc bootstrap
+./dc doctor
+./dc dev
 ```
 
-## Run Rust processes directly
+The control script creates/updates a private `.env`, generates the database and encryption keys once, creates missing dependency lockfiles and installs the locked dependencies. It never overwrites existing non-placeholder secrets. Keep `.env` out of Git.
 
-Set `services/calendar-api/.env` based on `services/calendar-api/.env.example`.
+Open `http://localhost:3000`; the Rust API is at `http://localhost:4100`. PostgreSQL is published on localhost port 5433 to avoid conflicts with a local PostgreSQL instance.
+
+## Use your DefComm account
+
+Calendar sign-in and registration are delegated to DefComm Identity (`https://backend.defcomm.ng/api`). Use an existing DefComm account. Calendar does not maintain a separate password or issue its own user JWT. The same DefComm bearer is used server-to-server when Calendar asks the Meeting Server to create a personal room. Room creation is disabled by default (`MEETING_CREATION_ENABLED=false`); enable it only when you intentionally want local events to create real rooms on the configured DefComm Meeting Server and consume the organizer's Meeting entitlement.
+
+## Configure email locally
+
+Email delivery is disabled by default. To test Resend, set `MAIL_ENABLED=true`, `RESEND_API_KEY` to a Resend sending-only key, and `MAIL_FROM_EMAIL` to a sender on your verified Resend domain in `.env`, then restart the API and worker. See [email configuration](deployment/email.md).
+
+## Useful controls
 
 ```bash
-cd services/calendar-api
-cargo run
+./dc test
+./dc health
+./dc logs
+./dc backup:local
+./dc down
 ```
 
-Second terminal:
-
-```bash
-cd services/calendar-api
-cargo run -- --worker
-```
-
-The API applies the initial idempotent schema at startup. In production, use a one-shot migration job before rolling out API and worker replicas.
+`./dc down` stops containers without deleting the PostgreSQL volume.

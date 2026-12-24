@@ -1,3 +1,7 @@
 packages:
   - "apps/*"
   - "packages/*"
+
+# Review and allow only the native binary package required by Next.js tooling.
+allowBuilds:
+  esbuild: true

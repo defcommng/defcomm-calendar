@@ -8,7 +8,7 @@ Install Node.js 22.16+ (including npm), Rust 1.100+, and Docker Engine with the 
 ./dc bootstrap
 ```
 
-The command creates a private root `.env`, generates random local database/JWT/webhook-encryption secrets, generates the pnpm and Cargo dependency lockfiles, installs JavaScript dependencies and fetches Rust dependencies. Commit the generated `pnpm-lock.yaml` and `services/calendar-api/Cargo.lock`; never commit `.env`.
+The command creates a private root `.env`, generates random local database, webhook-encryption and session-encryption secrets, synchronizes pnpm and Cargo lockfiles, installs JavaScript dependencies and fetches Rust dependencies. If a Rust manifest changed, local bootstrap/dev/test refreshes only the required Cargo lock resolution before building. Review and commit the generated `pnpm-lock.yaml` and `services/calendar-api/Cargo.lock`; never commit `.env`.
 
 If you need to run the steps separately:
 
@@ -19,7 +19,13 @@ If you need to run the steps separately:
 ./dc doctor
 ```
 
-`./dc lock` needs access to the npm and crates.io registries. The CI pipeline deliberately refuses to build without committed lockfiles so dependency versions are reproducible.
+`./dc lock` needs access to the npm and crates.io registries. The control script checks that Cargo.lock matches Cargo.toml rather than merely checking that the file exists. Local `./dc dev`, `./dc test`, `./dc install` and `./dc build` can refresh a stale Cargo lockfile automatically; inspect and commit that change. Production deployment and CI remain strict and use `--locked`, so they never mutate the dependency graph during a release build.
+
+## DefComm integrations and email
+
+The API defaults to the confirmed DefComm Identity and Meeting Server URLs. Browser login/register are delegated to `https://backend.defcomm.ng/api`; no local password or Calendar user JWT is created. Personal meeting rooms are requested through `https://meetingsdk.defcomm.ng/api/rooms` with the verified organizer bearer. `MEETING_CREATION_ENABLED` defaults to `false` to prevent accidental room creation against the live Meeting Server from a development or Render environment; set it to `true` deliberately when testing that integration.
+
+Email delivery is disabled for local development until configured. To exercise Resend, set `MAIL_ENABLED=true`, `RESEND_API_KEY` to a Resend sending-only API key, `MAIL_FROM_EMAIL` to an address on a Resend-verified domain, and optionally `RESEND_WEBHOOK_SECRET` after registering the Resend webhook. See [email operations](deployment/email.md).
 
 ## Start development
 

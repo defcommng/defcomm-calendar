@@ -1,6 +1,8 @@
 mod auth;
 mod config;
 mod errors;
+mod identity;
+mod mailer;
 mod meet;
 mod routes;
 mod webhooks;
@@ -16,13 +18,13 @@ use sqlx::postgres::PgPoolOptions;
 use std::{net::SocketAddr, time::Duration};
 use tower_http::{cors::CorsLayer, limit::RequestBodyLimitLayer, trace::TraceLayer};
 
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../packages/database/migrations");
-
 #[derive(Clone)]
 pub struct AppState {
     pub db: sqlx::PgPool,
     pub config: Config,
     pub http: reqwest::Client,
+    pub identity: identity::IdentityClient,
+    pub mailer: Option<mailer::Mailer>,
 }
 
 #[tokio::main]
@@ -49,24 +51,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     sqlx::query("SELECT 1").execute(&db).await?;
-    // SQLx tracks applied migrations and serializes concurrent migration attempts.
+    // Apply the idempotent schema steps while holding the PostgreSQL migration lock.
     let worker_mode = std::env::args().any(|arg| arg == "--worker");
     if !worker_mode {
-        MIGRATOR.run(&db).await?;
+        // Apply every idempotent schema step under one PostgreSQL advisory lock.
+        // The initial migration is deliberately safe to re-run on databases
+        // created by the earlier direct-SQL startup path.
+        let mut migration_tx = db.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(731904221)")
+            .execute(&mut *migration_tx)
+            .await?;
+        for migration in [
+            include_str!("../../../packages/database/migrations/001_initial.sql"),
+            include_str!("../../../packages/database/migrations/0002_defcomm_identity_meeting_email.sql"),
+            include_str!("../../../packages/database/migrations/0003_resend_webhook_delivery_tracking.sql"),
+            include_str!("../../../packages/database/migrations/0004_email_delivery_uncertainty.sql"),
+            include_str!("../../../packages/database/migrations/0005_remove_local_auth_storage.sql"),
+        ] {
+            sqlx::raw_sql(migration)
+                .execute(&mut *migration_tx)
+                .await?;
+        }
+        migration_tx.commit().await?;
     }
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    let identity = identity::IdentityClient::new(&config.identity_base_url, &config.identity_profile_url)?;
+    let mailer = mailer::Mailer::new(&config.mail, http.clone())?;
     let state = AppState {
         db,
         config: config.clone(),
         http,
+        identity,
+        mailer,
     };
 
     if worker_mode {
-        webhooks::run_worker(state).await;
+        tokio::join!(webhooks::run_worker(state.clone()), mailer::run_worker(state));
         return Ok(());
     }
 
@@ -95,10 +119,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         && std::env::var("RUN_WEBHOOK_WORKER").is_ok_and(|value| value.eq_ignore_ascii_case("true"))
     {
         let worker_state = state.clone();
-        tokio::spawn(async move {
-            webhooks::run_worker(worker_state).await;
-        });
-        tracing::warn!("Webhook worker is running in-process; use a dedicated worker in production");
+        tokio::spawn(async move { webhooks::run_worker(worker_state).await; });
+        let mail_state = state.clone();
+        tokio::spawn(async move { mailer::run_worker(mail_state).await; });
+        tracing::warn!("Background delivery workers are running in-process; use a dedicated worker in production");
     }
 
     let app = Router::new()

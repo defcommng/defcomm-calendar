@@ -10,17 +10,18 @@ Next.js Web App / External Apps / TypeScript SDKs
                   HTTPS / JSON API
                          |
                Rust Axum API Service
-        Tokio | SQLx | Auth | Calendar Domain
+       Tokio | SQLx | DefComm Identity | Calendar
                          |
                     PostgreSQL
+             |                    |
+    Webhook Outbox          Email Outbox
+             |                    |
+        Rust Worker (webhooks + Resend delivery)
                          |
-          Transactional Webhook Outbox
-                         |
-              Rust Webhook Worker
-                         |
-                  External Hooks
+                External Webhooks / Resend
 
-Rust API -- server-side adapter --> DefComm Meet Management API
+Rust API -- verified DefComm bearer --> DefComm Identity
+Rust API -- same organizer bearer --> DefComm Meeting Server
 ```
 
 ## Rust service
@@ -30,8 +31,10 @@ Rust API -- server-side adapter --> DefComm Meet Management API
 - Axum routing and HTTP response/error envelope.
 - Tokio async runtime and graceful shutdown.
 - SQLx PostgreSQL connection pool and parameterized SQL.
-- Argon2id password hashing, short-lived signed access JWTs, and opaque rotating refresh sessions.
-- Browser cookie and bearer/API-key authentication.
+- DefComm Identity adapter for registration, login, profile verification and logout.
+- Opaque DefComm `user_enid` mapping; no Calendar-owned human password hash or access JWT.
+- HttpOnly browser session cookie with hashed local session ID and AES-256-GCM encrypted upstream bearer in PostgreSQL.
+- Separate scoped `dc_live_` developer API keys.
 - Scope enforcement for API keys.
 - Calendar membership authorization (`owner`, `editor`, `viewer`).
 - Event CRUD, attendee persistence, free/busy and weekly availability rules.
@@ -43,17 +46,17 @@ The same Rust binary is deployed as two processes on a VPS:
 - `calendar-api`: HTTP server.
 - `calendar-api --worker`: webhook delivery worker.
 
-The two processes share code and database schema but have separate deployment/restart/scaling controls. The worker claims messages with `FOR UPDATE SKIP LOCKED`. For temporary Render Free QA only, `RUN_WEBHOOK_WORKER=true` starts the same worker loop inside the API process because Free does not provide a free background-worker service. That test mode is not suitable for dependable production delivery.
+The two processes share code and database schema but have separate deployment/restart/scaling controls. The worker claims webhook and email messages with `FOR UPDATE SKIP LOCKED`. For temporary Render Free QA only, `RUN_WEBHOOK_WORKER=true` starts the same worker loop inside the API process because Free does not provide a free background-worker service. That test mode is not suitable for dependable production delivery.
 
 ## Database and consistency
 
-PostgreSQL stores users, refresh tokens, calendars, memberships, events, attendees, API keys, webhook endpoints, deliveries and availability rules. Calendar/event mutations and their webhook outbox inserts use one SQL transaction. The delivery worker processes committed outbox records asynchronously.
+PostgreSQL stores minimal DefComm profile mappings needed for calendar ownership and relational joins, calendars, memberships, events, attendees, API keys, custom webhook endpoints/deliveries, email outbox rows, Resend webhook events and availability rules. It does not store human passwords, password hashes, DefComm bearer tokens or browser-session rows. Event and email-outbox mutations share one transaction. The worker processes committed webhook and email work asynchronously.
 
 The initial SQLx migration is `packages/database/migrations/0001_initial.sql`. SQLx tracks applied migration versions in `_sqlx_migrations`. Add future schema changes as new ordered migrations rather than editing a migration already deployed to production.
 
 ## Identity and permissions
 
-A user browser session authenticates through an HttpOnly access cookie. Third-party backend integrations use `dc_live_` API keys, hashed at rest and limited by scope. API keys are not intended for browser bundles. OAuth delegated-user grants and PKCE are planned but not included in this first release. For browser sessions, keep `SameSite=Lax` unless a reviewed CSRF and cross-site cookie design is implemented.
+Human accounts authenticate through DefComm Identity. The browser receives only a short-lived `dc_session` HttpOnly cookie containing an authenticated-encrypted DefComm bearer and expiry; the bearer is revalidated against the DefComm profile endpoint on authenticated requests. No login/session credential is written to PostgreSQL. Third-party backend integrations may use scoped `dc_live_` Calendar API keys, hashed at rest; they are not browser credentials and cannot create a personal Meeting room because room creation requires a verified DefComm bearer. OAuth delegated-user grants and PKCE are not included. State-changing browser requests require an allowed Origin and use `SameSite=Lax` cookies.
 
 Calendar roles:
 
@@ -69,9 +72,11 @@ The Rust API encrypts webhook signing secrets using AES-256-GCM before persisten
 
 Webhook destinations are resolved immediately before each delivery, non-public/reserved IP answers are rejected, and the validated addresses are pinned into the HTTP client's resolver for that request. Redirects are disabled and requests time out. Keep host/network egress restrictions as defence in depth. Public calendar event responses intentionally omit conference join URLs; keep meeting links behind authenticated event access. State-changing browser requests also pass an Origin allowlist check. Apply distributed rate limits at the ingress/API gateway; the current service does not yet implement a distributed limiter.
 
-## DefComm Meet adapter
+## DefComm Identity and Meeting adapter
 
-Calendar owns event records and scheduling. Meet owns rooms and conference lifecycle. When requested, the Rust API creates a private Meet room with a server-side management token and stores its returned join URL on the event. Calendar remains usable without Meet.
+DefComm Identity is the sole human-account authority. Calendar verifies the user's opaque bearer through `/api/user/profile` and maps the returned `user_enid` to its own internal relational UUID. Calendar does not create a second human identity or decode the bearer as a JWT.
+
+Calendar owns event records and scheduling. DefComm Meeting Server owns rooms and conference lifecycle. When requested, Calendar sends the organizer's verified bearer to `POST /api/rooms`; the Meeting Server independently verifies that bearer, derives room ownership, assigns the creator as host and enforces account entitlements. Calendar never holds Meeting application secrets or signs meeting JWTs.
 
 ## Performance design
 
@@ -84,5 +89,5 @@ Rust/Axum/Tokio provides a low-overhead asynchronous HTTP runtime. SQLx uses a b
 - OAuth authorization-code + PKCE and delegated external user grants are not yet implemented.
 - Google Calendar and Microsoft Graph sync adapters are not yet implemented.
 - iCalendar import/export and CalDAV are not yet implemented.
-- Invitation/reminder email delivery and mobile push scheduling are not yet implemented.
+- Email invitations, event updates/cancellations and user-requested test messages use a transactional Resend outbox. Verified Resend delivery webhooks update delivery, bounce and complaint state. Calendar reminders beyond event invitations/updates are not yet implemented.
 - Network-level outbound allow/deny policy remains required as defence in depth for webhook egress; application checks cannot replace host firewall policy.

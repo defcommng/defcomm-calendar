@@ -1,7 +1,8 @@
 'use client';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { FormEvent, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
 import { api } from '@/lib/api';
 import { useAuth } from './AuthProvider';
 
@@ -9,7 +10,7 @@ type KeyRow={id:string;name:string;key_prefix:string;scopes:string[];last_used_a
 type HookRow={id:string;url:string;eventTypes:string[];isActive:boolean;createdAt:string};
 type Delivery={id:string;endpointId:string;eventType:string;status:string;attempts:number;lastStatusCode:number|null;lastError:string|null;createdAt:string};
 const availableScopes=['calendar:read','calendar:write','events:read','events:write','availability:read','availability:write','webhooks:manage'];
-const eventTypes=['calendar.created','calendar.updated','event.created','event.updated','event.cancelled'];
+const eventTypes=['calendar.created','calendar.updated','event.created','event.updated','event.cancelled','event.meeting_ready'];
 
 export function DeveloperConsole(){
  const {user,loading}=useAuth(); const router=useRouter();

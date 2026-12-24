@@ -41,9 +41,13 @@ Add AAAA records only when IPv6 is correctly configured on the VPS and firewall.
    ```env
    WEB_DOMAIN=calendar.your-domain.ng
    API_DOMAIN=api.calendar.your-domain.ng
+   MAIL_ENABLED=true
+   RESEND_API_KEY=re_your_sending_only_key
+   MAIL_FROM_EMAIL=meetingsdk@defcomm.ng
+   MEETING_CREATION_ENABLED=true
    ```
 
-   Keep the generated `POSTGRES_PASSWORD`, `JWT_ACCESS_SECRET` and `WEBHOOK_ENCRYPTION_KEY`. Keep `COOKIE_DOMAIN` empty unless you have deliberately designed and reviewed a shared cookie-domain configuration. Never commit `.env`.
+   Keep the generated `POSTGRES_PASSWORD`, `SESSION_ENCRYPTION_KEY` and `WEBHOOK_ENCRYPTION_KEY`. Keep `COOKIE_DOMAIN` empty unless you have deliberately designed and reviewed a shared cookie-domain configuration. Never commit `.env`.
 
 7. Confirm the repository includes both dependency lockfiles and the working tree is on the `main` branch.
 
@@ -58,7 +62,9 @@ After DNS resolves to this VPS and inbound TCP 80/443 are reachable:
 
 The command validates the production Compose model, creates a pre-deployment database dump if an existing production database container is running, builds the API/web images, applies pending SQLx migrations through the API startup, and brings up Caddy, API, worker, web and PostgreSQL. Caddy automatically obtains and renews HTTPS certificates.
 
-Open `https://calendar.your-domain.ng` and check `https://api.calendar.your-domain.ng/health`.
+Open `https://calendar.your-domain.ng` and check `https://api.calendar.your-domain.ng/health`. The deploy control command automatically sets `CALENDAR_WEB_BASE_URL` and `WEB_ORIGIN` to the configured web domain so email links never point back to localhost.
+
+Create a Resend webhook at `https://api.calendar.your-domain.ng/v1/webhooks/resend`, select the delivery event types listed in [email operations](email.md), and save the returned `whsec_...` value as `RESEND_WEBHOOK_SECRET` in the protected `.env`. Restart the API and worker with `./dc deploy:vps` so the signature-verification secret is loaded.
 
 ## Operations
 

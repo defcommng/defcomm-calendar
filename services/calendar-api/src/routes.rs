@@ -2,10 +2,11 @@ use crate::{
     AppState,
     auth::{self, AuthKind, Identity},
     errors::{ApiError, envelope},
-    meet, webhooks,
+    meet, mailer, webhooks,
 };
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, Query, Request, State},
     http::{HeaderMap, Method, StatusCode, header},
     middleware::Next,
@@ -13,7 +14,6 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, NaiveTime, Utc};
-use password_hash::{PasswordHasher, PasswordVerifier};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Row, types::Json as SqlJson};
@@ -74,7 +74,6 @@ pub fn api_router() -> Router<AppState> {
     Router::new()
         .route("/v1/auth/register", post(register))
         .route("/v1/auth/login", post(login))
-        .route("/v1/auth/refresh", post(refresh))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/auth/me", get(me))
         .route("/v1/calendars", get(list_calendars).post(create_calendar))
@@ -101,6 +100,7 @@ pub fn api_router() -> Router<AppState> {
             "/v1/events/{id}",
             get(get_event).patch(update_event).delete(delete_event),
         )
+        .route("/v1/events/{id}/meeting/reconcile", post(reconcile_event_meeting))
         .route("/v1/public/calendars/{id}", get(get_public_calendar))
         .route("/v1/public/calendars/{id}/events", get(list_public_events))
         .route("/v1/freebusy", post(freebusy))
@@ -119,6 +119,10 @@ pub fn api_router() -> Router<AppState> {
             "/v1/webhooks/deliveries/{id}/retry",
             post(retry_webhook_delivery),
         )
+        .route("/v1/webhooks/resend", post(resend_webhook))
+        .route("/v1/email/test", post(test_email))
+        .route("/v1/email/deliveries", get(list_email_deliveries))
+        .route("/v1/email/deliveries/{id}/retry", post(retry_email_delivery))
 }
 
 fn data_response<T: serde::Serialize>(data: T) -> Response {
@@ -188,169 +192,183 @@ fn validate_email(email: &str) -> bool {
         && !email.ends_with('@')
 }
 
-// ---------- Authentication ----------
+// ---------- DefComm Identity authentication ----------
 #[derive(Deserialize)]
 struct RegisterInput {
     name: String,
     email: String,
+    phone: String,
     password: String,
 }
 #[derive(Deserialize)]
 struct LoginInput {
-    email: String,
-    password: String,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
 }
 
-async fn create_session(
-    state: &AppState,
-    user_id: Uuid,
-    email: &str,
-) -> Result<(String, String), ApiError> {
-    let refresh = auth::random_token("dcr_", 48);
-    sqlx::query("INSERT INTO refresh_tokens(user_id,token_hash,expires_at) VALUES($1,$2,now()+interval '30 days')")
-        .bind(user_id).bind(auth::sha256(&refresh)).execute(&state.db).await?;
-    let access = auth::issue_access_token(user_id, email, &state.config)?;
-    Ok((access, refresh))
-}
+
 async fn register(
     State(state): State<AppState>,
     Json(input): Json<RegisterInput>,
 ) -> Result<Response, ApiError> {
     let name = input.name.trim();
-    let email = input.email.trim().to_lowercase();
+    let email = input.email.trim().to_ascii_lowercase();
+    let phone = input.phone.trim();
+    let phone_digits = phone.chars().filter(|ch| ch.is_ascii_digit()).count();
     if name.chars().count() < 2
         || name.chars().count() > 100
         || !validate_email(&email)
-        || !(10..=128).contains(&input.password.len())
+        // DefComm Identity owns password policy. Calendar only enforces a
+        // transport-size bound and never invents a separate minimum length.
+        || input.password.is_empty()
+        || input.password.len() > 512
+        || phone.len() > 32
+        || phone_digits < 7
+        || phone.chars().any(|ch| ch.is_control())
     {
         return Err(ApiError::bad(
-            "Name, email or password does not meet the required format",
+            "Name, email, phone or password does not meet the required format",
             "VALIDATION_ERROR",
         ));
     }
-    let salt = password_hash::SaltString::generate(&mut rand::rngs::OsRng);
-    let password_hash = argon2::Argon2::default()
-        .hash_password(input.password.as_bytes(), &salt)
-        .map_err(|_| ApiError::internal())?
-        .to_string();
-    let mut tx = state.db.begin().await?;
-    let created = sqlx::query(
-        "INSERT INTO users(name,email,password_hash) VALUES($1,$2,$3) RETURNING id,name,email",
-    )
-    .bind(name)
-    .bind(&email)
-    .bind(password_hash)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| {
-        if let sqlx::Error::Database(db) = &e {
-            if db.code().as_deref() == Some("23505") {
-                return ApiError::conflict(
-                    "An account with this email already exists",
-                    "EMAIL_IN_USE",
-                );
-            }
-        }
-        ApiError::from(e)
-    })?;
-    let user_id: Uuid = created.try_get("id").map_err(|_| ApiError::internal())?;
-    let user_name: String = created.try_get("name").map_err(|_| ApiError::internal())?;
-    let user_email: String = created.try_get("email").map_err(|_| ApiError::internal())?;
-    let calendar_id: Uuid = sqlx::query_scalar("INSERT INTO calendars(owner_id,name,timezone,is_default) VALUES($1,'My Calendar','UTC',true) RETURNING id")
-        .bind(user_id).fetch_one(&mut *tx).await?;
-    sqlx::query("INSERT INTO calendar_members(calendar_id,user_id,role) VALUES($1,$2,'owner')")
-        .bind(calendar_id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    let (access, refresh) = create_session(&state, user_id, &user_email).await?;
-    let mut response =
-        data_response(json!({"user":{"id":user_id,"name":user_name,"email":user_email}}));
-    response = auth::attach_session_cookies(response, &access, &refresh, &state.config);
-    *response.status_mut() = StatusCode::CREATED;
-    Ok(response)
+
+    // Registration is delegated to the canonical DefComm account service.
+    // Calendar never stores, hashes, resets or independently verifies passwords.
+    let _upstream_result = state.identity.register(name, &email, phone, &input.password).await?;
+    Ok((StatusCode::CREATED, envelope(json!({
+        "registered": true,
+        "requiresLogin": true,
+        "message": "Your DefComm account registration was submitted. Complete any verification requested by DefComm, then sign in with the same account."
+    }))).into_response())
 }
+
 async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(input): Json<LoginInput>,
 ) -> Result<Response, ApiError> {
-    let email = input.email.trim().to_lowercase();
-    if !validate_email(&email) || input.password.is_empty() {
-        return Err(ApiError::bad(
-            "A valid email and password are required",
-            "VALIDATION_ERROR",
-        ));
+    // Two supported entry paths:
+    // 1. An already-authenticated DefComm product can pass the actual DefComm
+    //    bearer in Authorization. This is the same trust flow as Meeting Server.
+    // 2. The Calendar sign-in form can exchange email/password at DefComm's
+    //    documented POST /login endpoint, then verify the returned bearer.
+    let authorization = headers.get(header::AUTHORIZATION)
+        .map(|value| value.to_str().map(str::to_owned))
+        .transpose()
+        .map_err(|_| ApiError::unauth("Authorization header is invalid"))?;
+
+    let (access_token, token_was_issued_here, expected_email) = match authorization {
+        Some(value) => {
+            let (scheme, token) = value.split_once(' ')
+                .ok_or_else(|| ApiError::unauth("Use Authorization: Bearer <DefComm access token>"))?;
+            if !scheme.eq_ignore_ascii_case("bearer") || token.trim().is_empty() {
+                return Err(ApiError::unauth("Use Authorization: Bearer <DefComm access token>"));
+            }
+            let token = token.trim();
+            if token.starts_with("dc_live_") || token.len() > 4096 {
+                return Err(ApiError::unauth("A valid DefComm user access token is required; Calendar API keys are not user sessions"));
+            }
+            (token.to_owned(), false, input.email.as_deref().map(|v| v.trim().to_ascii_lowercase()))
+        }
+        None => {
+            let email = input.email.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+            let password = input.password.as_deref().unwrap_or_default();
+            if !validate_email(&email) || password.is_empty() || password.len() > 512 {
+                return Err(ApiError::bad("Provide a valid DefComm email and password, or an existing DefComm bearer token", "VALIDATION_ERROR"));
+            }
+            let device_token = auth::random_token("calendar-web-", 24);
+            let token = state.identity.login(&email, password, &device_token).await?;
+            (token, true, Some(email))
+        }
+    };
+
+    // Profile verification is mandatory for both paths. This sends the exact
+    // token to GET /api/user/profile with Authorization: Bearer <token>.
+    let profile = match state.identity.verify(&access_token).await {
+        Ok(profile) => profile,
+        Err(error) => {
+            if token_was_issued_here {
+                state.identity.logout(&access_token).await;
+            }
+            return Err(error);
+        }
+    };
+    if expected_email.as_deref().is_some_and(|email| profile.email != email) {
+        if token_was_issued_here {
+            state.identity.logout(&access_token).await;
+        }
+        return Err(ApiError::unauth("The verified DefComm profile does not match the supplied email address"));
     }
-    let row = sqlx::query("SELECT id,name,email,password_hash FROM users WHERE email=$1 LIMIT 1")
-        .bind(&email)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| ApiError::unauth("Email or password is incorrect"))?;
-    let hash: String = row
-        .try_get("password_hash")
-        .map_err(|_| ApiError::internal())?;
-    let parsed = password_hash::PasswordHash::new(&hash).map_err(|_| ApiError::internal())?;
-    if argon2::Argon2::default()
-        .verify_password(input.password.as_bytes(), &parsed)
-        .is_err()
-    {
-        return Err(ApiError::unauth("Email or password is incorrect"));
+
+    let user_id = match auth::persist_profile(&state, &profile).await {
+        Ok(user_id) => user_id,
+        Err(error) => {
+            if token_was_issued_here {
+                state.identity.logout(&access_token).await;
+            }
+            return Err(error);
+        }
+    };
+    if let Err(error) = auth::ensure_default_calendar(&state, user_id).await {
+        if token_was_issued_here {
+            state.identity.logout(&access_token).await;
+        }
+        return Err(error);
     }
-    let id: Uuid = row.try_get("id").map_err(|_| ApiError::internal())?;
-    let name: String = row.try_get("name").map_err(|_| ApiError::internal())?;
-    let email: String = row.try_get("email").map_err(|_| ApiError::internal())?;
-    let (access, refresh) = create_session(&state, id, &email).await?;
-    let mut response = data_response(json!({"user":{"id":id,"name":name,"email":email}}));
-    response = auth::attach_session_cookies(response, &access, &refresh, &state.config);
+    let session_cookie = match auth::create_session(&state, &access_token).await {
+        Ok(cookie) => cookie,
+        Err(error) => {
+            if token_was_issued_here {
+                state.identity.logout(&access_token).await;
+            }
+            return Err(error);
+        }
+    };
+    let identity = Identity {
+        user_id,
+        identity_subject: profile.subject,
+        name: profile.name,
+        email: profile.email,
+        avatar_url: profile.avatar_url,
+        role: profile.role,
+        is_admin: profile.is_admin.unwrap_or(false),
+        scopes: vec!["*".into()],
+        kind: AuthKind::Defcomm,
+        api_key_id: None,
+        upstream_access_token: None,
+    };
+    let mut response = data_response(json!({"user":auth::api_user(&identity)}));
+    response = auth::attach_session_cookie(response, &session_cookie, &state.config);
     Ok(response)
 }
-async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    let old_token = auth::refresh_cookie(&headers)
-        .ok_or_else(|| ApiError::unauth("Refresh session missing"))?;
-    let old_hash = auth::sha256(&old_token);
-    let mut tx = state.db.begin().await?;
-    let row = sqlx::query("SELECT rt.id,rt.user_id,u.name,u.email FROM refresh_tokens rt JOIN users u ON u.id=rt.user_id WHERE rt.token_hash=$1 AND rt.revoked_at IS NULL AND rt.expires_at>now() FOR UPDATE")
-        .bind(old_hash).fetch_optional(&mut *tx).await?.ok_or_else(|| ApiError::unauth("Refresh session expired"))?;
-    let token_id: Uuid = row.try_get("id").map_err(|_| ApiError::internal())?;
-    let user_id: Uuid = row.try_get("user_id").map_err(|_| ApiError::internal())?;
-    let name: String = row.try_get("name").map_err(|_| ApiError::internal())?;
-    let email: String = row.try_get("email").map_err(|_| ApiError::internal())?;
-    sqlx::query("UPDATE refresh_tokens SET revoked_at=now() WHERE id=$1")
-        .bind(token_id)
-        .execute(&mut *tx)
-        .await?;
-    let new_refresh = auth::random_token("dcr_", 48);
-    sqlx::query("INSERT INTO refresh_tokens(user_id,token_hash,expires_at) VALUES($1,$2,now()+interval '30 days')")
-        .bind(user_id).bind(auth::sha256(&new_refresh)).execute(&mut *tx).await?;
-    tx.commit().await?;
-    let access = auth::issue_access_token(user_id, &email, &state.config)?;
-    let mut response = data_response(json!({"user":{"id":user_id,"name":name,"email":email}}));
-    response = auth::attach_session_cookies(response, &access, &new_refresh, &state.config);
-    Ok(response)
-}
+
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    if let Some(token) = auth::refresh_cookie(&headers) {
-        sqlx::query(
-            "UPDATE refresh_tokens SET revoked_at=now() WHERE token_hash=$1 AND revoked_at IS NULL",
-        )
-        .bind(auth::sha256(&token))
-        .execute(&state.db)
-        .await?;
+    // Revoke the local session first. Upstream logout is best-effort so a
+    // DefComm outage cannot leave the Calendar cookie valid.
+    let mut upstream_token = match auth::revoke_session(&state, &headers) {
+        Ok(token) => token,
+        Err(error) => {
+            tracing::warn!(code = error.code, "Calendar session revoked with a token cleanup/decryption warning");
+            None
+        }
+    };
+    if upstream_token.is_none() {
+        upstream_token = headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .filter(|value| !value.starts_with("dc_live_") && value.len() <= 4096)
+            .map(str::to_owned);
     }
+    if let Some(token) = upstream_token { state.identity.logout(&token).await; }
     let mut response = data_response(json!({"loggedOut":true}));
-    response = auth::clear_session_cookies(response, &state.config);
+    response = auth::clear_session_cookie(response, &state.config);
     Ok(response)
 }
+
 async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let identity = auth::authenticate(&headers, &state).await?;
-    let row = sqlx::query("SELECT id,name,email,created_at FROM users WHERE id=$1")
-        .bind(identity.user_id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| ApiError::unauth("Account no longer exists"))?;
-    let value = json!({"id":row.try_get::<Uuid,_>("id").map_err(|_|ApiError::internal())?,"name":row.try_get::<String,_>("name").map_err(|_|ApiError::internal())?,"email":row.try_get::<String,_>("email").map_err(|_|ApiError::internal())?,"created_at":row.try_get::<DateTime<Utc>,_>("created_at").map_err(|_|ApiError::internal())?});
-    Ok(data_response(value))
+    Ok(data_response(auth::api_user(&identity)))
 }
 
 // ---------- Calendars ----------
@@ -675,6 +693,7 @@ fn validate_event_fields(
 ) -> Result<(), ApiError> {
     if title.trim().is_empty()
         || title.len() > 250
+        || title.chars().any(char::is_control)
         || timezone.is_empty()
         || timezone.len() > 100
         || !matches!(status, "confirmed" | "tentative" | "cancelled")
@@ -699,7 +718,7 @@ fn validate_event_fields(
 }
 async fn event_json(state: &AppState, id: Uuid) -> Result<Value, ApiError> {
     let value:SqlJson<Value>=sqlx::query_scalar(
-        "SELECT json_build_object('id',e.id,'calendarId',e.calendar_id,'organizerId',e.organizer_id,'title',e.title,'description',e.description,'location',e.location,'startsAt',e.starts_at,'endsAt',e.ends_at,'timezone',e.timezone,'allDay',e.all_day,'recurrenceRule',e.recurrence_rule,'status',e.status,'visibility',e.visibility,'conferenceProvider',e.conference_provider,'conferenceUrl',e.conference_url,'createdAt',e.created_at,'updatedAt',e.updated_at,'attendees',COALESCE((SELECT json_agg(json_build_object('id',a.id,'email',a.email,'name',a.name,'response',a.response,'optional',a.is_optional)) FROM event_attendees a WHERE a.event_id=e.id),'[]'::json)) FROM calendar_events e WHERE e.id=$1"
+        "SELECT json_build_object('id',e.id,'calendarId',e.calendar_id,'organizerId',e.organizer_id,'title',e.title,'description',e.description,'location',e.location,'startsAt',e.starts_at,'endsAt',e.ends_at,'timezone',e.timezone,'allDay',e.all_day,'recurrenceRule',e.recurrence_rule,'status',e.status,'visibility',e.visibility,'conferenceProvider',e.conference_provider,'conferenceUrl',e.conference_url,'meetingRoomId',e.meeting_room_id,'meetingRoomCode',e.meeting_room_code,'meetingStatus',e.meeting_status,'createdAt',e.created_at,'updatedAt',e.updated_at,'attendees',COALESCE((SELECT json_agg(json_build_object('id',a.id,'email',a.email,'name',a.name,'response',a.response,'optional',a.is_optional)) FROM event_attendees a WHERE a.event_id=e.id),'[]'::json)) FROM calendar_events e WHERE e.id=$1"
     ).bind(id).fetch_optional(&state.db).await?.ok_or_else(||ApiError::not_found("Event not found","EVENT_NOT_FOUND"))?;
     Ok(value.0)
 }
@@ -748,8 +767,8 @@ async fn list_events(
         return Ok(data_response(Vec::<Value>::new()));
     }
     let values:SqlJson<Value>=sqlx::query_scalar(
-        "SELECT COALESCE(json_agg(x.event ORDER BY x.starts_at),'[]'::json) FROM (SELECT e.starts_at,json_build_object('id',e.id,'calendarId',e.calendar_id,'organizerId',e.organizer_id,'title',e.title,'description',e.description,'location',e.location,'startsAt',e.starts_at,'endsAt',e.ends_at,'timezone',e.timezone,'allDay',e.all_day,'recurrenceRule',e.recurrence_rule,'status',e.status,'visibility',e.visibility,'conferenceProvider',e.conference_provider,'conferenceUrl',e.conference_url,'createdAt',e.created_at,'updatedAt',e.updated_at,'attendees',COALESCE((SELECT json_agg(json_build_object('id',a.id,'email',a.email,'name',a.name,'response',a.response,'optional',a.is_optional)) FROM event_attendees a WHERE a.event_id=e.id),'[]'::json)) AS event FROM calendar_events e WHERE e.calendar_id=ANY($1) AND e.status<>'cancelled' AND ($2::timestamptz IS NULL OR e.ends_at >= $2) AND ($3::timestamptz IS NULL OR e.starts_at < $3) ORDER BY e.starts_at LIMIT 2000) x"
-    ).bind(visible).bind(query.from).bind(query.to).fetch_one(&state.db).await?;
+        "SELECT COALESCE(json_agg(x.event ORDER BY x.starts_at),'[]'::json) FROM (SELECT e.starts_at,json_build_object('id',e.id,'calendarId',e.calendar_id,'organizerId',e.organizer_id,'title',e.title,'description',e.description,'location',e.location,'startsAt',e.starts_at,'endsAt',e.ends_at,'timezone',e.timezone,'allDay',e.all_day,'recurrenceRule',e.recurrence_rule,'status',e.status,'visibility',e.visibility,'conferenceProvider',e.conference_provider,'conferenceUrl',e.conference_url,'meetingRoomId',e.meeting_room_id,'meetingRoomCode',e.meeting_room_code,'meetingStatus',e.meeting_status,'createdAt',e.created_at,'updatedAt',e.updated_at,'attendees',COALESCE((SELECT json_agg(json_build_object('id',a.id,'email',a.email,'name',a.name,'response',a.response,'optional',a.is_optional)) FROM event_attendees a WHERE a.event_id=e.id),'[]'::json)) AS event FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.calendar_id=ANY($1) AND e.status<>'cancelled' AND (e.visibility<>'private' OR e.organizer_id=$2 OR c.owner_id=$2) AND ($3::timestamptz IS NULL OR e.ends_at >= $3) AND ($4::timestamptz IS NULL OR e.starts_at < $4) ORDER BY e.starts_at LIMIT 2000) x"
+    ).bind(visible).bind(identity.user_id).bind(query.from).bind(query.to).fetch_one(&state.db).await?;
     Ok(data_response(values.0))
 }
 async fn create_event(
@@ -759,61 +778,220 @@ async fn create_event(
 ) -> Result<Response, ApiError> {
     let identity = require_scope(&headers, &state, "events:write").await?;
     if input.ends_at <= input.starts_at {
-        return Err(ApiError::bad(
-            "Event end must be after its start",
-            "INVALID_EVENT_RANGE",
-        ));
+        return Err(ApiError::bad("Event end must be after its start", "INVALID_EVENT_RANGE"));
     }
     let timezone = input.timezone.unwrap_or_else(|| "UTC".into());
     let status = input.status.unwrap_or_else(|| "confirmed".into());
     let visibility = input.visibility.unwrap_or_else(|| "default".into());
-    validate_event_fields(
-        &input.title,
-        &timezone,
-        &status,
-        &visibility,
-        &input.attendees,
-    )?;
+    validate_event_fields(&input.title, &timezone, &status, &visibility, &input.attendees)?;
     if input.description.as_ref().is_some_and(|v| v.len() > 10000)
         || input.location.as_ref().is_some_and(|v| v.len() > 1000)
-        || input
-            .recurrence_rule
-            .as_ref()
-            .is_some_and(|v| v.len() > 1000)
+        || input.recurrence_rule.as_ref().is_some_and(|v| v.len() > 1000)
     {
-        return Err(ApiError::bad(
-            "Event description, location or recurrence rule is too long",
-            "VALIDATION_ERROR",
-        ));
+        return Err(ApiError::bad("Event description, location or recurrence rule is too long", "VALIDATION_ERROR"));
     }
-    assert_calendar_role(
-        &state,
-        input.calendar_id,
-        identity.user_id,
-        &["owner", "editor"],
-    )
-    .await?;
-    let conference = if input.create_meet_link {
-        Some(meet::create_room(&state, &input.title).await?)
-    } else {
-        None
-    };
+    assert_calendar_role(&state, input.calendar_id, identity.user_id, &["owner", "editor"]).await?;
+    if input.create_meet_link {
+        if !state.config.meeting_creation_enabled {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MEETING_INTEGRATION_DISABLED",
+                "DefComm Meeting room creation is disabled in this environment. Enable it only when this environment is authorized to create rooms on the configured Meeting Server.",
+            ));
+        }
+        // An API key cannot silently create a personal room: the Meeting Server
+        // must receive the real user's DefComm identity token and own the room.
+        auth::user_only(&identity)?;
+    }
+
+    let event_id = Uuid::new_v4();
+    let mail_version = Uuid::new_v4().to_string();
+    let calendar_url = format!("{}/calendar?event={event_id}", state.config.calendar_web_base_url);
     let mut tx = state.db.begin().await?;
-    let id:Uuid=sqlx::query_scalar("INSERT INTO calendar_events(calendar_id,organizer_id,title,description,location,starts_at,ends_at,timezone,all_day,recurrence_rule,status,visibility,conference_provider,conference_url) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::event_status,$12,$13,$14) RETURNING id")
-        .bind(input.calendar_id).bind(identity.user_id).bind(input.title.trim()).bind(input.description).bind(input.location).bind(input.starts_at).bind(input.ends_at).bind(timezone).bind(input.all_day).bind(input.recurrence_rule).bind(status).bind(visibility).bind(conference.as_ref().map(|c|c.0.as_str())).bind(conference.as_ref().map(|c|c.1.as_str())).fetch_one(&mut *tx).await?;
-    for attendee in input.attendees {
-        sqlx::query("INSERT INTO event_attendees(event_id,email,name,is_optional) VALUES($1,$2,$3,$4) ON CONFLICT(event_id,email) DO NOTHING").bind(id).bind(attendee.email.trim().to_lowercase()).bind(attendee.name).bind(attendee.optional).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO calendar_events(id,calendar_id,organizer_id,title,description,location,starts_at,ends_at,timezone,all_day,recurrence_rule,status,visibility,conference_provider,conference_url,meeting_status) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::event_status,$13,NULL,NULL,$14)"
+    )
+    .bind(event_id)
+    .bind(input.calendar_id)
+    .bind(identity.user_id)
+    .bind(input.title.trim())
+    .bind(input.description.as_deref())
+    .bind(input.location.as_deref())
+    .bind(input.starts_at)
+    .bind(input.ends_at)
+    .bind(&timezone)
+    .bind(input.all_day)
+    .bind(input.recurrence_rule.as_deref())
+    .bind(&status)
+    .bind(&visibility)
+    .bind(if input.create_meet_link { "provisioning" } else { "none" })
+    .execute(&mut *tx).await?;
+
+    for attendee in &input.attendees {
+        sqlx::query("INSERT INTO event_attendees(event_id,email,name,is_optional) VALUES($1,$2,$3,$4) ON CONFLICT(event_id,email) DO NOTHING")
+            .bind(event_id)
+            .bind(attendee.email.trim().to_ascii_lowercase())
+            .bind(attendee.name.as_deref())
+            .bind(attendee.optional)
+            .execute(&mut *tx).await?;
     }
-    webhooks::enqueue(
+
+    let invitation_payload = json!({
+        "title": input.title.trim(),
+        "description": input.description,
+        "location": input.location,
+        "startsAt": input.starts_at.to_rfc3339(),
+        "endsAt": input.ends_at.to_rfc3339(),
+        "timezone": timezone,
+        "organizerName": identity.name,
+        "calendarUrl": calendar_url,
+        "meetingUrl": ""
+    });
+    mailer::enqueue_for_attendees(
         &mut tx,
         identity.user_id,
-        "event.created",
-        json!({"eventId":id,"calendarId":input.calendar_id}),
-    )
-    .await?;
+        event_id,
+        "event_invitation",
+        &mail_version,
+        invitation_payload,
+        if input.create_meet_link { 30 } else { 0 },
+    ).await?;
+
+    webhooks::enqueue(&mut tx, identity.user_id, "event.created", json!({"eventId":event_id,"calendarId":input.calendar_id})).await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, envelope(event_json(&state, id).await?)).into_response())
+
+    // Meeting creation is deliberately performed after the calendar event has
+    // committed. A remote timeout may mean the Meeting Server created a room;
+    // such cases are recorded as needs_reconciliation and never auto-retried.
+    if input.create_meet_link {
+        match meet::create_room(&state, &identity, event_id, &input.title, input.description.as_deref()).await {
+            Ok(room) => {
+                sqlx::query(
+                    "UPDATE calendar_events SET conference_provider='defcomm_meet',conference_url=$2,meeting_room_id=$3,meeting_room_code=$4,meeting_status='ready',updated_at=now() WHERE id=$1"
+                )
+                .bind(event_id).bind(&room.join_url).bind(room.id).bind(&room.code)
+                .execute(&state.db).await?;
+                // The invitation rows were committed with the event. Fill the
+                // trusted join URL before their 30-second scheduled delivery.
+                let mut email_tx = state.db.begin().await?;
+                sqlx::query(
+                    "UPDATE email_outbox SET payload=jsonb_set(payload,'{meetingUrl}',to_jsonb($2::text),true),updated_at=now() \
+                     WHERE event_id=$1 AND template_key='event_invitation' AND status IN ('pending','retrying','dead') AND outcome_uncertain=false"
+                ).bind(event_id).bind(&room.join_url).execute(&mut *email_tx).await?;
+                let invitation_already_claimed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM email_outbox WHERE event_id=$1 AND template_key='event_invitation' AND status IN ('sent','sending'))"
+                ).bind(event_id).fetch_one(&mut *email_tx).await?;
+                if invitation_already_claimed {
+                    let follow_up = json!({
+                        "title": input.title.trim(),
+                        "description": input.description,
+                        "location": input.location,
+                        "startsAt": input.starts_at.to_rfc3339(),
+                        "endsAt": input.ends_at.to_rfc3339(),
+                        "timezone": timezone,
+                        "organizerName": identity.name,
+                        "calendarUrl": calendar_url,
+                        "meetingUrl": room.join_url
+                    });
+                    mailer::enqueue_for_attendees(
+                        &mut email_tx,
+                        identity.user_id,
+                        event_id,
+                        "event_updated",
+                        &format!("meeting-ready:{}", room.code),
+                        follow_up,
+                        0,
+                    ).await?;
+                }
+                email_tx.commit().await?;
+            }
+            Err(failure) => {
+                let meeting_status = if failure.uncertain { "needs_reconciliation" } else { "failed" };
+                sqlx::query("UPDATE calendar_events SET meeting_status=$2,updated_at=now() WHERE id=$1")
+                    .bind(event_id).bind(meeting_status).execute(&state.db).await?;
+                tracing::warn!(event_id=%event_id, meeting_status, reason=failure.message, "DefComm Meeting room was not provisioned");
+            }
+        }
+    }
+    Ok((StatusCode::CREATED, envelope(event_json(&state, event_id).await?)).into_response())
 }
+
+
+async fn reconcile_event_meeting(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<Response, ApiError> {
+    let identity = auth::authenticate(&headers, &state).await?;
+    auth::user_only(&identity)?;
+    let event_id = parse_uuid(&raw, "Invalid event ID")?;
+    let row = sqlx::query(
+        "SELECT organizer_id,title,description,location,starts_at,ends_at,timezone,calendar_id,meeting_status FROM calendar_events WHERE id=$1"
+    ).bind(event_id).fetch_optional(&state.db).await?
+        .ok_or_else(|| ApiError::not_found("Event not found", "EVENT_NOT_FOUND"))?;
+    let organizer_id: Uuid = row.try_get("organizer_id").map_err(|_| ApiError::internal())?;
+    let meeting_status: String = row.try_get("meeting_status").map_err(|_| ApiError::internal())?;
+    if organizer_id != identity.user_id {
+        return Err(ApiError::forbidden("Only the event organizer can reconcile its DefComm Meeting room"));
+    }
+    if !matches!(meeting_status.as_str(), "needs_reconciliation" | "provisioning") {
+        return Err(ApiError::conflict("This event does not have a meeting room awaiting reconciliation", "MEETING_NOT_RECONCILABLE"));
+    }
+    let room = meet::reconcile_room(&state, &identity, event_id).await
+        .map_err(|failure| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "MEETING_RECONCILIATION_UNAVAILABLE", failure.message))?;
+    let Some(room) = room else {
+        return Err(ApiError::conflict(
+            "No matching room is visible in the organizer's DefComm Meeting room list yet. Calendar did not create another room. Retry this check later or contact support.",
+            "MEETING_ROOM_NOT_FOUND",
+        ));
+    };
+    let title: String = row.try_get("title").map_err(|_| ApiError::internal())?;
+    let description: Option<String> = row.try_get("description").map_err(|_| ApiError::internal())?;
+    let location: Option<String> = row.try_get("location").map_err(|_| ApiError::internal())?;
+    let starts_at: DateTime<Utc> = row.try_get("starts_at").map_err(|_| ApiError::internal())?;
+    let ends_at: DateTime<Utc> = row.try_get("ends_at").map_err(|_| ApiError::internal())?;
+    let timezone: String = row.try_get("timezone").map_err(|_| ApiError::internal())?;
+    let calendar_id: Uuid = row.try_get("calendar_id").map_err(|_| ApiError::internal())?;
+    let calendar_url = format!("{}/calendar?event={event_id}", state.config.calendar_web_base_url);
+    let mut tx = state.db.begin().await?;
+    sqlx::query(
+        "UPDATE calendar_events SET conference_provider='defcomm_meet',conference_url=$2,meeting_room_id=$3,meeting_room_code=$4,meeting_status='ready',updated_at=now() WHERE id=$1 AND organizer_id=$5"
+    ).bind(event_id).bind(&room.join_url).bind(room.id).bind(&room.code).bind(identity.user_id)
+        .execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE email_outbox SET payload=jsonb_set(payload,'{meetingUrl}',to_jsonb($2::text),true),updated_at=now() WHERE event_id=$1 AND template_key='event_invitation' AND status IN ('pending','retrying','dead') AND outcome_uncertain=false"
+    ).bind(event_id).bind(&room.join_url).execute(&mut *tx).await?;
+    let invitation_already_claimed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM email_outbox WHERE event_id=$1 AND template_key='event_invitation' AND status IN ('sent','sending'))"
+    ).bind(event_id).fetch_one(&mut *tx).await?;
+    if invitation_already_claimed {
+        let follow_up = json!({
+            "title": title,
+            "description": description,
+            "location": location,
+            "startsAt": starts_at.to_rfc3339(),
+            "endsAt": ends_at.to_rfc3339(),
+            "timezone": timezone,
+            "organizerName": identity.name,
+            "calendarUrl": calendar_url,
+            "meetingUrl": room.join_url
+        });
+        mailer::enqueue_for_attendees(
+            &mut tx,
+            identity.user_id,
+            event_id,
+            "event_updated",
+            &format!("meeting-ready:{}", room.code),
+            follow_up,
+            0,
+        ).await?;
+    }
+    webhooks::enqueue(&mut tx, identity.user_id, "event.meeting_ready", json!({"eventId":event_id,"calendarId":calendar_id,"roomCode":room.code})).await?;
+    tx.commit().await?;
+    Ok(data_response(event_json(&state, event_id).await?))
+}
+
 async fn get_event(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -828,13 +1006,20 @@ async fn get_event(
             .ok_or_else(ApiError::internal)?,
         "Invalid calendar reference",
     )?;
-    assert_calendar_role(
+    let role = assert_calendar_role(
         &state,
         calendar_id,
         identity.user_id,
         &["owner", "editor", "viewer"],
     )
     .await?;
+    let organizer_id = event["organizerId"].as_str().and_then(|value| Uuid::parse_str(value).ok());
+    if event["visibility"].as_str() == Some("private")
+        && role != "owner"
+        && organizer_id != Some(identity.user_id)
+    {
+        return Err(ApiError::not_found("Event not found", "EVENT_NOT_FOUND"));
+    }
     Ok(data_response(event))
 }
 async fn update_event(
@@ -846,99 +1031,60 @@ async fn update_event(
     let identity = require_scope(&headers, &state, "events:write").await?;
     let id = parse_uuid(&raw, "Invalid event ID")?;
     let current = event_json(&state, id).await?;
-    let calendar_id = parse_uuid(
-        current["calendarId"]
-            .as_str()
-            .ok_or_else(ApiError::internal)?,
-        "Invalid calendar reference",
-    )?;
-    assert_calendar_role(&state, calendar_id, identity.user_id, &["owner", "editor"]).await?;
-    let title = input
-        .title
-        .unwrap_or_else(|| current["title"].as_str().unwrap_or_default().to_owned());
-    let starts = input.starts_at.unwrap_or_else(|| {
-        current["startsAt"]
-            .as_str()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(Utc::now)
-    });
-    let ends = input.ends_at.unwrap_or_else(|| {
-        current["endsAt"]
-            .as_str()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(Utc::now)
-    });
-    if ends <= starts {
-        return Err(ApiError::bad(
-            "Event end must be after its start",
-            "INVALID_EVENT_RANGE",
-        ));
-    }
-    let timezone = input
-        .timezone
-        .unwrap_or_else(|| current["timezone"].as_str().unwrap_or("UTC").into());
-    let status = input
-        .status
-        .unwrap_or_else(|| current["status"].as_str().unwrap_or("confirmed").into());
-    let visibility = input
-        .visibility
-        .unwrap_or_else(|| current["visibility"].as_str().unwrap_or("default").into());
-    if title.trim().is_empty()
-        || title.len() > 250
-        || timezone.is_empty()
-        || !matches!(status.as_str(), "confirmed" | "tentative" | "cancelled")
-        || !matches!(visibility.as_str(), "default" | "private" | "public")
+    let calendar_id = parse_uuid(current["calendarId"].as_str().ok_or_else(ApiError::internal)?, "Invalid calendar reference")?;
+    let role = assert_calendar_role(&state, calendar_id, identity.user_id, &["owner", "editor"]).await?;
+    let event_organizer = current["organizerId"].as_str().and_then(|value| Uuid::parse_str(value).ok());
+    if current["visibility"].as_str() == Some("private")
+        && role != "owner"
+        && event_organizer != Some(identity.user_id)
     {
-        return Err(ApiError::bad(
-            "Event fields are invalid",
-            "VALIDATION_ERROR",
-        ));
+        return Err(ApiError::not_found("Event not found", "EVENT_NOT_FOUND"));
     }
-    let description = input
-        .description
-        .or_else(|| current["description"].as_str().map(str::to_owned));
-    let location = input
-        .location
-        .or_else(|| current["location"].as_str().map(str::to_owned));
-    let recurrence = input
-        .recurrence_rule
-        .or_else(|| current["recurrenceRule"].as_str().map(str::to_owned));
-    let all_day = input
-        .all_day
-        .unwrap_or(current["allDay"].as_bool().unwrap_or(false));
+    let title = input.title.unwrap_or_else(|| current["title"].as_str().unwrap_or_default().to_owned());
+    let starts = input.starts_at.unwrap_or_else(|| current["startsAt"].as_str().and_then(|s|s.parse().ok()).unwrap_or_else(Utc::now));
+    let ends = input.ends_at.unwrap_or_else(|| current["endsAt"].as_str().and_then(|s|s.parse().ok()).unwrap_or_else(Utc::now));
+    if ends <= starts { return Err(ApiError::bad("Event end must be after its start", "INVALID_EVENT_RANGE")); }
+    let timezone = input.timezone.unwrap_or_else(|| current["timezone"].as_str().unwrap_or("UTC").into());
+    let status = input.status.unwrap_or_else(|| current["status"].as_str().unwrap_or("confirmed").into());
+    let visibility = input.visibility.unwrap_or_else(|| current["visibility"].as_str().unwrap_or("default").into());
+    if title.trim().is_empty() || title.len()>250 || title.chars().any(char::is_control) || timezone.is_empty() || timezone.len()>100
+        || !matches!(status.as_str(),"confirmed"|"tentative"|"cancelled")
+        || !matches!(visibility.as_str(),"default"|"private"|"public") {
+        return Err(ApiError::bad("Event fields are invalid", "VALIDATION_ERROR"));
+    }
+    let description = input.description.or_else(||current["description"].as_str().map(str::to_owned));
+    let location = input.location.or_else(||current["location"].as_str().map(str::to_owned));
+    let recurrence = input.recurrence_rule.or_else(||current["recurrenceRule"].as_str().map(str::to_owned));
+    let all_day = input.all_day.unwrap_or(current["allDay"].as_bool().unwrap_or(false));
     let mut tx = state.db.begin().await?;
     sqlx::query("UPDATE calendar_events SET title=$2,description=$3,location=$4,starts_at=$5,ends_at=$6,timezone=$7,all_day=$8,recurrence_rule=$9,status=$10::event_status,visibility=$11,updated_at=now() WHERE id=$1")
-        .bind(id).bind(title.trim()).bind(description).bind(location).bind(starts).bind(ends).bind(timezone).bind(all_day).bind(recurrence).bind(&status).bind(&visibility).execute(&mut *tx).await?;
+        .bind(id).bind(title.trim()).bind(&description).bind(&location).bind(starts).bind(ends).bind(&timezone).bind(all_day).bind(&recurrence).bind(&status).bind(&visibility).execute(&mut *tx).await?;
     if let Some(attendees) = input.attendees {
-        if attendees.len() > 200 || attendees.iter().any(|a| !validate_email(&a.email)) {
-            return Err(ApiError::bad(
-                "Attendee details are invalid",
-                "VALIDATION_ERROR",
-            ));
+        if attendees.len()>200 || attendees.iter().any(|a|!validate_email(&a.email) || a.name.as_ref().is_some_and(|name|name.len()>100)) {
+            return Err(ApiError::bad("Attendee details are invalid", "VALIDATION_ERROR"));
         }
-        sqlx::query("DELETE FROM event_attendees WHERE event_id=$1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query("DELETE FROM event_attendees WHERE event_id=$1").bind(id).execute(&mut *tx).await?;
         for attendee in attendees {
-            sqlx::query("INSERT INTO event_attendees(event_id,email,name,is_optional) VALUES($1,$2,$3,$4) ON CONFLICT(event_id,email) DO NOTHING").bind(id).bind(attendee.email.trim().to_lowercase()).bind(attendee.name).bind(attendee.optional).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO event_attendees(event_id,email,name,is_optional) VALUES($1,$2,$3,$4) ON CONFLICT(event_id,email) DO NOTHING")
+                .bind(id).bind(attendee.email.trim().to_ascii_lowercase()).bind(attendee.name).bind(attendee.optional).execute(&mut *tx).await?;
         }
     }
-    let event_type = if status == "cancelled" {
-        "event.cancelled"
-    } else {
-        "event.updated"
-    };
-    webhooks::enqueue(
-        &mut tx,
-        identity.user_id,
-        event_type,
-        json!({"eventId":id,"calendarId":calendar_id}),
-    )
-    .await?;
+    let event_type = if status=="cancelled" {"event.cancelled"} else {"event.updated"};
+    let template = if status=="cancelled" {"event_cancelled"} else {"event_updated"};
+    let version = Uuid::new_v4().to_string();
+    let payload = json!({
+        "title": title.trim(), "description": description, "location": location,
+        "startsAt": starts.to_rfc3339(), "endsAt": ends.to_rfc3339(), "timezone": timezone,
+        "organizerName": identity.name,
+        "calendarUrl": format!("{}/calendar?event={id}", state.config.calendar_web_base_url),
+        "meetingUrl": current["conferenceUrl"].as_str().unwrap_or("")
+    });
+    mailer::enqueue_for_attendees(&mut tx, identity.user_id, id, template, &version, payload, 0).await?;
+    webhooks::enqueue(&mut tx, identity.user_id, event_type, json!({"eventId":id,"calendarId":calendar_id})).await?;
     tx.commit().await?;
-    Ok(data_response(event_json(&state, id).await?))
+    Ok(data_response(event_json(&state,id).await?))
 }
+
 async fn delete_event(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -947,27 +1093,123 @@ async fn delete_event(
     let identity = require_scope(&headers, &state, "events:write").await?;
     let id = parse_uuid(&raw, "Invalid event ID")?;
     let current = event_json(&state, id).await?;
-    let calendar_id = parse_uuid(
-        current["calendarId"]
-            .as_str()
-            .ok_or_else(ApiError::internal)?,
-        "Invalid calendar reference",
-    )?;
-    assert_calendar_role(&state, calendar_id, identity.user_id, &["owner", "editor"]).await?;
+    let calendar_id = parse_uuid(current["calendarId"].as_str().ok_or_else(ApiError::internal)?, "Invalid calendar reference")?;
+    let role = assert_calendar_role(&state, calendar_id, identity.user_id, &["owner", "editor"]).await?;
+    let event_organizer = current["organizerId"].as_str().and_then(|value| Uuid::parse_str(value).ok());
+    if current["visibility"].as_str() == Some("private")
+        && role != "owner"
+        && event_organizer != Some(identity.user_id)
+    {
+        return Err(ApiError::not_found("Event not found", "EVENT_NOT_FOUND"));
+    }
     let mut tx = state.db.begin().await?;
-    webhooks::enqueue(
-        &mut tx,
-        identity.user_id,
-        "event.cancelled",
-        json!({"eventId":id,"calendarId":calendar_id}),
-    )
-    .await?;
-    sqlx::query("DELETE FROM calendar_events WHERE id=$1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    let payload = json!({
+        "title": current["title"], "description": current["description"], "location": current["location"],
+        "startsAt": current["startsAt"], "endsAt": current["endsAt"], "timezone": current["timezone"],
+        "organizerName": identity.name,
+        "calendarUrl": format!("{}/calendar", state.config.calendar_web_base_url),
+        "meetingUrl": current["conferenceUrl"].as_str().unwrap_or("")
+    });
+    mailer::enqueue_for_attendees(&mut tx, identity.user_id, id, "event_cancelled", &Uuid::new_v4().to_string(), payload, 0).await?;
+    webhooks::enqueue(&mut tx, identity.user_id, "event.cancelled", json!({"eventId":id,"calendarId":calendar_id})).await?;
+    sqlx::query("DELETE FROM calendar_events WHERE id=$1").bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(empty_response())
+}
+
+
+// ---------- Transactional email delivery ----------
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EmailDeliveriesQuery {
+    limit: Option<i64>,
+}
+
+async fn resend_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let inserted = mailer::process_resend_webhook(&state, &headers, &body).await?;
+    Ok((StatusCode::OK, Json(json!({"received": true, "duplicate": !inserted}))).into_response())
+}
+
+async fn test_email(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let identity = auth::authenticate(&headers, &state).await?;
+    auth::user_only(&identity)?;
+    if state.mailer.is_none() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "EMAIL_NOT_CONFIGURED",
+            "Transactional email is not configured on this deployment. Configure a Resend sending-only API key and verified sender domain first.",
+        ));
+    }
+    let mut tx = state.db.begin().await?;
+    // Serialize test-email rate checks per account to avoid concurrent requests
+    // bypassing the limit. The recipient is always the authenticated profile email.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(identity.user_id.to_string())
+        .execute(&mut *tx).await?;
+    let recent: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM email_outbox WHERE owner_id=$1 AND template_key='email_test' AND created_at>now()-interval '10 minutes'"
+    ).bind(identity.user_id).fetch_one(&mut *tx).await?;
+    if recent >= 3 {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "EMAIL_TEST_RATE_LIMITED",
+            "You can request up to three test emails every ten minutes.",
+        ));
+    }
+    let delivery_id = mailer::enqueue_test_email(&mut tx, identity.user_id, &identity.email, &identity.name).await?;
+    tx.commit().await?;
+    Ok((StatusCode::ACCEPTED, envelope(json!({
+        "queued": true,
+        "deliveryId": delivery_id,
+        "recipient": identity.email,
+        "message": "A test message has been queued for your DefComm account email address."
+    }))).into_response())
+}
+
+async fn list_email_deliveries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<EmailDeliveriesQuery>,
+) -> Result<Response, ApiError> {
+    let identity = require_scope(&headers, &state, "email:read").await?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let values: SqlJson<Value> = sqlx::query_scalar(
+        "SELECT COALESCE(json_agg(x.item ORDER BY x.created_at DESC),'[]'::json) FROM ( \
+           SELECT created_at,json_build_object( \
+             'id',id,'eventId',event_id,'recipientEmail',recipient_email,'recipientName',recipient_name, \
+             'template',template_key,'status',status,'attempts',attempts,'providerMessageId',provider_message_id,'providerStatus',provider_status,'providerDeliveredAt',provider_delivered_at,'providerFailureReason',provider_failure_reason,'outcomeUncertain',outcome_uncertain,'lastError',last_error, \
+             'sentAt',sent_at,'createdAt',created_at \
+           ) AS item FROM email_outbox WHERE owner_id=$1 ORDER BY created_at DESC LIMIT $2 \
+         ) x"
+    ).bind(identity.user_id).bind(limit).fetch_one(&state.db).await?;
+    Ok(data_response(values.0))
+}
+
+async fn retry_email_delivery(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<Response, ApiError> {
+    let identity = require_scope(&headers, &state, "email:manage").await?;
+    auth::user_only(&identity)?;
+    let id = parse_uuid(&raw, "Invalid email delivery ID")?;
+    let retry_key = format!("email-manual-retry:{}", Uuid::new_v4());
+    let row = sqlx::query(
+        "UPDATE email_outbox SET idempotency_key=$3,status='pending',attempts=0,next_attempt_at=now(),locked_until=NULL,last_error=NULL,updated_at=now() \
+         WHERE id=$1 AND owner_id=$2 AND status='dead' AND outcome_uncertain=false \
+         RETURNING id"
+    ).bind(id).bind(identity.user_id).bind(retry_key).fetch_optional(&state.db).await?;
+    if row.is_none() {
+        return Err(ApiError::conflict(
+            "Only definitively rejected deliveries can be retried. An uncertain delivery may already have been accepted by Resend and must be reconciled before another send.",
+            "EMAIL_DELIVERY_NOT_RETRYABLE",
+        ));
+    }
+    Ok(data_response(json!({"queued":true,"deliveryId":id})))
 }
 
 // ---------- Public calendars and availability ----------
@@ -1107,7 +1349,7 @@ async fn put_availability_rules(
 }
 
 // ---------- Developer keys and webhooks ----------
-const API_SCOPES: [&str; 7] = [
+const API_SCOPES: [&str; 9] = [
     "calendar:read",
     "calendar:write",
     "events:read",
@@ -1115,13 +1357,16 @@ const API_SCOPES: [&str; 7] = [
     "availability:read",
     "availability:write",
     "webhooks:manage",
+    "email:read",
+    "email:manage",
 ];
-const WEBHOOK_EVENTS: [&str; 5] = [
+const WEBHOOK_EVENTS: [&str; 6] = [
     "calendar.created",
     "calendar.updated",
     "event.created",
     "event.updated",
     "event.cancelled",
+    "event.meeting_ready",
 ];
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

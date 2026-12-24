@@ -8,6 +8,7 @@ servers:
     description: Local development
 security:
   - bearerAuth: []
+  - calendarSession: []
 paths:
   /health:
     get:
@@ -18,43 +19,48 @@ paths:
   /v1/auth/register:
     post:
       security: []
-      summary: Create a user account and default calendar
+      summary: Register through the canonical DefComm Identity service
+      description: Delegates account creation to https://backend.defcomm.ng/api/register. Complete any upstream verification, then sign in with the same DefComm account. Calendar does not store passwords or create a separate identity.
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/RegisterInput' }
       responses:
-        '201': { description: Account created; session cookies are set }
+        '201': { description: DefComm registration submitted; additional account verification may be required before sign-in }
         '409': { description: Email already registered }
   /v1/auth/login:
     post:
       security: []
-      summary: Sign in
+      summary: Establish a Calendar session from a verified DefComm identity
+      description: Send either email/password JSON for Calendar to exchange at POST https://backend.defcomm.ng/api/login, or send an existing DefComm user token in the Authorization Bearer header. In both cases Calendar verifies the resulting opaque token against GET https://backend.defcomm.ng/api/user/profile before setting an authenticated-encrypted HttpOnly session cookie. Calendar API keys are not accepted as user tokens. The upstream bearer and password are not stored in PostgreSQL and the browser receives only the Calendar cookie.
+      parameters:
+        - in: header
+          name: Authorization
+          required: false
+          description: Optional existing DefComm Identity access token. When present, Calendar skips password exchange and verifies this exact bearer using the same profile endpoint as DefComm Meeting Server.
+          schema:
+            type: string
+            example: Bearer <DEFCOMM_IDENTITY_ACCESS_TOKEN>
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/LoginInput' }
       responses:
-        '200': { description: Signed in; access and refresh cookies are set }
-        '401': { description: Invalid credentials }
-  /v1/auth/refresh:
-    post:
-      security: []
-      summary: Rotate refresh session and refresh the HttpOnly access cookie
-      responses:
-        '200': { description: Session refreshed }
-        '401': { description: Refresh session expired }
+        '200': { description: Signed in; HttpOnly dc_session cookie set }
+        '401': { description: Identity credentials/token rejected }
+        '403': { description: DefComm Identity denied password sign-in }
+        '502': { description: DefComm Identity is unavailable or returned an invalid response }
   /v1/auth/logout:
     post:
       security: []
-      summary: Revoke refresh session and clear cookies
+      summary: Revoke the Calendar session, best-effort revoke the upstream DefComm bearer, and clear the HttpOnly session cookie
       responses:
         '200': { description: Logged out }
   /v1/auth/me:
     get:
-      summary: Get current user
+      summary: Get current user from a verified DefComm Identity session or scoped Calendar API key
       responses:
         '200': { description: Current user }
         '401': { description: Not authenticated }
@@ -173,6 +179,20 @@ paths:
       summary: Delete an event
       responses:
         '204': { description: Event deleted }
+  /v1/events/{id}/meeting/reconcile:
+    post:
+      summary: Reconcile an existing DefComm Meeting room for an event
+      description: Organizer-only. Searches the organizer's own Meeting Server room list for the event marker. Never creates a new room.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Existing room recovered and linked to the event }
+        '403': { description: Only the verified event organizer may reconcile the room }
+        '409': { description: No matching room yet or the event is not awaiting reconciliation }
+        '503': { description: Meeting Server room list is temporarily unavailable }
   /v1/public/calendars/{id}:
     get:
       security: []
@@ -265,9 +285,33 @@ paths:
               required: [url, eventTypes]
               properties:
                 url: { type: string, format: uri }
-                eventTypes: { type: array, items: { type: string } }
+                eventTypes:
+                  type: array
+                  items:
+                    type: string
+                    enum: [calendar.created, calendar.updated, event.created, event.updated, event.cancelled, event.meeting_ready]
       responses:
         '201': { description: Endpoint registered; signing secret returned once }
+  /v1/webhooks/resend:
+    post:
+      summary: Receive a Resend email delivery event
+      description: Public provider callback; the server verifies the raw body against Svix headers and deduplicates by svix-id.
+      responses:
+        '200': { description: Event received or duplicate ignored }
+        '401': { description: Invalid signature or stale timestamp }
+        '503': { description: Resend webhook verification is not configured }
+  /v1/email/test:
+    post:
+      summary: Queue a test message to the authenticated DefComm profile email
+      responses:
+        '202': { description: Test message queued }
+        '429': { description: Account test-email rate limit reached }
+        '503': { description: Resend is not configured }
+  /v1/email/deliveries:
+    get:
+      summary: List the current user's email delivery history
+      responses:
+        '200': { description: Outbox and provider delivery status, including Resend message ID }
   /v1/webhooks/deliveries:
     get:
       summary: List recent webhook deliveries
@@ -289,15 +333,21 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
-      description: User access JWT or scoped dc_live_ API key. Browser sessions use secure HTTP-only cookies.
+      description: Opaque DefComm Identity bearer for user-authenticated server-to-server calls, or a scoped dc_live_ Calendar API key for permitted developer operations.
+    calendarSession:
+      type: apiKey
+      in: cookie
+      name: dc_session
+      description: Browser-only HttpOnly Calendar session cookie. It is an opaque random session identifier; the associated DefComm bearer is encrypted at rest by the Calendar API.
   schemas:
     RegisterInput:
       type: object
-      required: [name, email, password]
+      required: [name, email, phone, password]
       properties:
         name: { type: string, minLength: 2, maxLength: 100 }
         email: { type: string, format: email }
-        password: { type: string, minLength: 10, maxLength: 128 }
+        phone: { type: string, minLength: 7, maxLength: 32 }
+        password: { type: string, maxLength: 512, description: Password is forwarded to DefComm Identity; its own password policy is authoritative. }
     LoginInput:
       type: object
       required: [email, password]

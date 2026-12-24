@@ -37,16 +37,25 @@ services:
       PORT: 4100
       DB_POOL_MAX: ${DB_POOL_MAX:-15}
       WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
-      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?Run ./dc setup to generate JWT_ACCESS_SECRET}
       WEBHOOK_ENCRYPTION_KEY: ${WEBHOOK_ENCRYPTION_KEY:?Run ./dc setup to generate WEBHOOK_ENCRYPTION_KEY}
+      SESSION_ENCRYPTION_KEY: ${SESSION_ENCRYPTION_KEY:?Run ./dc setup to generate SESSION_ENCRYPTION_KEY}
       COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       COOKIE_SAME_SITE: ${COOKIE_SAME_SITE:-lax}
       APP_ENV: ${APP_ENV:-development}
       RUN_WEBHOOK_WORKER: ${RUN_WEBHOOK_WORKER:-false}
-      DEFCOMM_MEET_BASE_URL: ${DEFCOMM_MEET_BASE_URL:-}
-      DEFCOMM_MEET_MANAGEMENT_TOKEN: ${DEFCOMM_MEET_MANAGEMENT_TOKEN:-}
+      DEFCOMM_IDENTITY_BASE_URL: ${DEFCOMM_IDENTITY_BASE_URL:-https://backend.defcomm.ng/api}
+      DEFCOMM_IDENTITY_PROFILE_URL: ${DEFCOMM_IDENTITY_PROFILE_URL:-https://backend.defcomm.ng/api/user/profile}
+      DEFCOMM_MEET_BASE_URL: ${DEFCOMM_MEET_BASE_URL:-https://meetingsdk.defcomm.ng/api}
       DEFCOMM_MEET_JOIN_BASE_URL: ${DEFCOMM_MEET_JOIN_BASE_URL:-https://meet.defcomm.ng}
+      MEETING_CREATION_ENABLED: ${MEETING_CREATION_ENABLED:-false}
+      CALENDAR_WEB_BASE_URL: ${CALENDAR_WEB_BASE_URL:-http://localhost:3000}
+      MAIL_ENABLED: ${MAIL_ENABLED:-false}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      RESEND_WEBHOOK_SECRET: ${RESEND_WEBHOOK_SECRET:-}
+      MAIL_FROM_EMAIL: ${MAIL_FROM_EMAIL:-meetingsdk@defcomm.ng}
+      MAIL_FROM_NAME: ${MAIL_FROM_NAME:-DefComm Calendar}
+      MAIL_REPLY_TO: ${MAIL_REPLY_TO:-}
       RUST_LOG: ${RUST_LOG:-defcomm_calendar_api=info,tower_http=info}
     depends_on:
       db:
@@ -75,8 +84,24 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-defcomm}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-defcomm_calendar}
       DB_POOL_MAX: ${DB_POOL_MAX:-15}
-      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?Run ./dc setup to generate JWT_ACCESS_SECRET}
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
       WEBHOOK_ENCRYPTION_KEY: ${WEBHOOK_ENCRYPTION_KEY:?Run ./dc setup to generate WEBHOOK_ENCRYPTION_KEY}
+      SESSION_ENCRYPTION_KEY: ${SESSION_ENCRYPTION_KEY:?Run ./dc setup to generate SESSION_ENCRYPTION_KEY}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      COOKIE_SAME_SITE: ${COOKIE_SAME_SITE:-lax}
+      DEFCOMM_IDENTITY_BASE_URL: ${DEFCOMM_IDENTITY_BASE_URL:-https://backend.defcomm.ng/api}
+      DEFCOMM_IDENTITY_PROFILE_URL: ${DEFCOMM_IDENTITY_PROFILE_URL:-https://backend.defcomm.ng/api/user/profile}
+      DEFCOMM_MEET_BASE_URL: ${DEFCOMM_MEET_BASE_URL:-https://meetingsdk.defcomm.ng/api}
+      DEFCOMM_MEET_JOIN_BASE_URL: ${DEFCOMM_MEET_JOIN_BASE_URL:-https://meet.defcomm.ng}
+      MEETING_CREATION_ENABLED: ${MEETING_CREATION_ENABLED:-false}
+      CALENDAR_WEB_BASE_URL: ${CALENDAR_WEB_BASE_URL:-http://localhost:3000}
+      MAIL_ENABLED: ${MAIL_ENABLED:-false}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      RESEND_WEBHOOK_SECRET: ${RESEND_WEBHOOK_SECRET:-}
+      MAIL_FROM_EMAIL: ${MAIL_FROM_EMAIL:-meetingsdk@defcomm.ng}
+      MAIL_FROM_NAME: ${MAIL_FROM_NAME:-DefComm Calendar}
+      MAIL_REPLY_TO: ${MAIL_REPLY_TO:-}
       APP_ENV: ${APP_ENV:-development}
       RUST_LOG: ${RUST_LOG:-defcomm_calendar_api=info,tower_http=info}
     depends_on:

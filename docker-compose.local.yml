@@ -1,7 +1,7 @@
 services:
   db:
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${LOCAL_DB_PORT:-5433}:5432"
   calendar-api:
     ports:
       - "127.0.0.1:4100:4100"

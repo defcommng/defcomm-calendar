@@ -22,9 +22,11 @@ A backup is only useful when it can be restored. Regularly restore into an isola
 ## Credential handling
 
 - Keep `.env` mode `0600` and outside Git.
-- Rotate database, JWT and webhook-encryption credentials if they may have been included in a source archive, shared logs or commits.
-- Rotating the JWT signing secret invalidates all active access JWTs; users must sign in/refresh with a valid refresh token or re-authenticate depending on session state.
-- The webhook encryption key protects stored webhook secrets. Do not rotate it without a planned re-encryption process for existing `webhook_endpoints` rows; otherwise existing webhook secrets cannot be decrypted for delivery.
+- Rotate database, Resend API, webhook-encryption and session-encryption credentials if they may have been included in a source archive, shared logs or commits. Revoke any exposed DefComm Identity bearer through the DefComm account service.
+- Calendar does not issue human-account JWTs or maintain a refresh-token authority. Browser sessions are short-lived authenticated-encrypted HttpOnly cookies containing the DefComm bearer; Calendar does not persist passwords, bearer tokens, or browser-session rows in PostgreSQL. DefComm logout/token revocation invalidates the upstream credential.
+- `WEBHOOK_ENCRYPTION_KEY` protects customer-registered webhook secrets. Do not rotate it without re-encrypting existing `webhook_endpoints` rows.
+- `SESSION_ENCRYPTION_KEY` protects the encrypted browser-session cookie. Rotating it immediately invalidates existing Calendar browser cookies; users must sign in again.
+- `RESEND_WEBHOOK_SECRET` verifies incoming delivery callbacks. Rotate it in Resend and Calendar in a coordinated window. `RESEND_API_KEY` should be a sending-only key restricted to the verified sender domain.
 - Restrict SSH and Docker access; keep GitHub deployment keys and Render deploy hooks in the secret store.
 
 ## Incident response
@@ -38,4 +40,4 @@ A backup is only useful when it can be restored. Regularly restore into an isola
 
 ## Known operational gaps
 
-The platform still needs a production-grade distributed API rate limiter, external monitoring/alerting, automated off-site backup scheduling, full disaster-recovery exercises and load testing. The current calendar feature set also does not implement recurrence expansion, conflict-safe public bookings, invitations/reminders, OAuth delegation or third-party calendar synchronization. Do not treat those gaps as covered by the deployment automation.
+The platform still needs a production-grade distributed API rate limiter, external monitoring/alerting, automated off-site backup scheduling, full disaster-recovery exercises and load testing. The current calendar feature set still needs recurrence expansion, conflict-safe public bookings, scheduled reminders, OAuth delegation and third-party calendar synchronization. Invitations and event update/cancellation emails are implemented through the transactional Resend outbox. Do not treat those gaps as covered by the deployment automation.

@@ -15,7 +15,7 @@
     "api:test": "cargo test --manifest-path services/calendar-api/Cargo.toml",
     "test": "node ./scripts/dc.mjs test",
     "build": "node ./scripts/dc.mjs build",
-    "typecheck": "pnpm -r typecheck",
+    "typecheck": "node ./scripts/dc.mjs typecheck",
     "lint": "pnpm -r lint",
     "dc": "node ./scripts/dc.mjs",
     "lock": "node ./scripts/dc.mjs lock",

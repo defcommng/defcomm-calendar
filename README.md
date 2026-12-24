@@ -86,14 +86,14 @@ Migrations are versioned under `packages/database/migrations` and run through SQ
 
 - Never commit `.env`, signing keys, webhook encryption keys, database passwords, deployment hooks or SSH private keys. Run `./dc setup` to generate fresh local secrets.
 - The archive supplied for review included a populated `.env`. Treat every credential previously used from that file as exposed and rotate it before connecting a real database or deploying.
-- Production requires HTTPS, `COOKIE_SECURE=true`, a production `WEB_ORIGIN`, strong independently generated secrets, private PostgreSQL networking and restricted host access.
+- Production requires HTTPS, `COOKIE_SECURE=true`, a production `WEB_ORIGIN`, strong independently generated secrets, private PostgreSQL networking and restricted host access. Production Identity/Meeting destinations are pinned to the reviewed DefComm domains so a misconfigured URL cannot receive a user's upstream bearer. `MEETING_CREATION_ENABLED` is opt-in and must be explicitly enabled only in a deployment authorized to create real rooms.
 - Webhook delivery resolves and pins public DNS answers for each connection, rejects private/reserved IP ranges, disables redirects and applies a request timeout. Keep host/network egress restrictions as an additional defence.
 - The API currently has no distributed rate limiter. Put authentication and public API routes behind a gateway/WAF rate limit before exposing a production service to untrusted internet traffic.
 - Backups created by `./dc backup` are stored in `backups/` and are not uploaded off-host automatically. Configure encrypted off-site backup retention and regularly test restore procedures.
 
 ## Current product scope
 
-This repository is an initial calendar platform, not full Google Calendar parity. RFC 5545 recurrence expansion/exceptions, conflict-safe public booking transactions, OAuth authorization-code + PKCE, Google/Microsoft two-way sync, CalDAV, email invitations/reminders, organization billing and mobile clients remain separate feature work. Recurrence rules are stored but are not yet expanded into event occurrences. Do not present those features as supported until implemented and tested.
+This repository is an initial calendar platform, not full Google Calendar parity. RFC 5545 recurrence expansion/exceptions, conflict-safe public booking transactions, OAuth authorization-code + PKCE, Google/Microsoft two-way sync, CalDAV, scheduled email reminders, organization billing and mobile clients remain separate feature work. Basic event invitations, updates and cancellations are implemented through the transactional email outbox. Recurrence rules are stored but are not yet expanded into event occurrences. Do not present those features as supported until implemented and tested.
 
 ## Further documentation
 
@@ -105,3 +105,17 @@ This repository is an initial calendar platform, not full Google Calendar parity
 - [VPS deployment](docs/deployment/vps.md)
 - [CI/CD setup](docs/deployment/ci-cd.md)
 - [Operations and recovery](docs/deployment/operations.md)
+
+
+## DefComm ecosystem integration
+
+Calendar uses the canonical DefComm Identity API (`https://backend.defcomm.ng/api`) and verifies the opaque DefComm bearer against `/user/profile`. It does not store a second password hash or issue its own human-account JWT. Browser sessions use a short-lived authenticated-encrypted HttpOnly cookie; Calendar does not store passwords, password hashes, upstream bearer tokens or browser-session rows in PostgreSQL.
+
+DefComm Meeting links are created by the Rust API through the personal, identity-authenticated Meeting Server endpoint `POST https://meetingsdk.defcomm.ng/api/rooms`. Calendar passes the organizer's verified DefComm bearer, stores the returned room reference, and links to `https://meet.defcomm.ng/join?roomCode={room_code}`. The Meeting Server remains responsible for room ownership, host assignment and meeting entitlements. Calendar never signs meeting JWTs or exposes meeting secrets to the browser. See [the integration guide](docs/integrations/defcomm-identity-meeting.md).
+
+Transactional invitations, event updates, cancellations and test messages are written to a PostgreSQL outbox in the same transaction as the event change. A separate worker sends them through the Resend Email API using stable idempotency keys. Production requires `MAIL_ENABLED=true`, a Resend sending-only API key and a sender address on a domain verified by Resend. See [email setup and operations](docs/deployment/email.md).
+
+
+## Email delivery status webhooks
+
+The Resend outbox records provider acceptance separately from final delivery. Configure the signed Resend webhook at `/v1/webhooks/resend` and set `RESEND_WEBHOOK_SECRET` to receive verified delivered, bounced, complained, delayed and failed events. See [email setup and operations](docs/deployment/email.md).

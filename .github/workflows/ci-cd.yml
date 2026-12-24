@@ -78,13 +78,14 @@ jobs:
       - name: Validate local and production Compose configurations
         env:
           POSTGRES_PASSWORD: ci-placeholder-only
-          JWT_ACCESS_SECRET: ci-placeholder-jwt-secret-should-not-be-used
-          WEBHOOK_ENCRYPTION_KEY: Y2ktcGxhY2Vob2xkZXktMzI=
+          SESSION_ENCRYPTION_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+          WEBHOOK_ENCRYPTION_KEY: Y2ktd2ViaG9vay1lbmNyeXB0aW9uLWtleS0zMi1ieXRlcw==
           WEB_DOMAIN: calendar.example.invalid
           API_DOMAIN: api.calendar.example.invalid
           APP_ENV: production
           COOKIE_SECURE: 'true'
           COOKIE_SAME_SITE: lax
+          MAIL_ENABLED: "false"
           WEB_ORIGIN: https://calendar.example.invalid
           NEXT_PUBLIC_API_URL: https://api.calendar.example.invalid
         run: |
