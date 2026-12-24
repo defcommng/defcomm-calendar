@@ -73,18 +73,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .execute(&mut *migration_tx)
             .await?;
         for (migration_name, migration) in [
-            ("001_initial.sql", include_str!("../../../packages/database/migrations/001_initial.sql")),
-            ("0002_defcomm_identity_meeting_email.sql", include_str!("../../../packages/database/migrations/0002_defcomm_identity_meeting_email.sql")),
-            ("0003_resend_webhook_delivery_tracking.sql", include_str!("../../../packages/database/migrations/0003_resend_webhook_delivery_tracking.sql")),
-            ("0004_email_delivery_uncertainty.sql", include_str!("../../../packages/database/migrations/0004_email_delivery_uncertainty.sql")),
-            ("0005_remove_local_auth_storage.sql", include_str!("../../../packages/database/migrations/0005_remove_local_auth_storage.sql")),
-            ("0006_invitations_responses.sql", include_str!("../../../packages/database/migrations/0006_invitations_responses.sql")),
+            (
+                "001_initial.sql",
+                include_str!("../../../packages/database/migrations/001_initial.sql"),
+            ),
+            (
+                "0002_defcomm_identity_meeting_email.sql",
+                include_str!(
+                    "../../../packages/database/migrations/0002_defcomm_identity_meeting_email.sql"
+                ),
+            ),
+            (
+                "0003_resend_webhook_delivery_tracking.sql",
+                include_str!(
+                    "../../../packages/database/migrations/0003_resend_webhook_delivery_tracking.sql"
+                ),
+            ),
+            (
+                "0004_email_delivery_uncertainty.sql",
+                include_str!(
+                    "../../../packages/database/migrations/0004_email_delivery_uncertainty.sql"
+                ),
+            ),
+            (
+                "0005_remove_local_auth_storage.sql",
+                include_str!(
+                    "../../../packages/database/migrations/0005_remove_local_auth_storage.sql"
+                ),
+            ),
+            (
+                "0006_invitations_responses.sql",
+                include_str!(
+                    "../../../packages/database/migrations/0006_invitations_responses.sql"
+                ),
+            ),
         ] {
             tracing::info!(migration = migration_name, "Applying database migration");
-            if let Err(error) = sqlx::raw_sql(migration)
-                .execute(&mut *migration_tx)
-                .await
-            {
+            if let Err(error) = sqlx::raw_sql(migration).execute(&mut *migration_tx).await {
                 tracing::error!(migration = migration_name, error = %error, "Database migration failed; transaction will roll back and API startup will stop");
                 return Err(Box::new(error));
             }
@@ -98,7 +123,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let identity = identity::IdentityClient::new(&config.identity_base_url, &config.identity_profile_url)?;
+    let identity =
+        identity::IdentityClient::new(&config.identity_base_url, &config.identity_profile_url)?;
     let mailer = mailer::Mailer::new(&config.mail, http.clone())?;
     let state = AppState {
         db,
@@ -109,7 +135,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if worker_mode {
-        tokio::join!(webhooks::run_worker(state.clone()), mailer::run_worker(state));
+        tokio::join!(
+            webhooks::run_worker(state.clone()),
+            mailer::run_worker(state)
+        );
         return Ok(());
     }
 
@@ -138,10 +167,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         && std::env::var("RUN_WEBHOOK_WORKER").is_ok_and(|value| value.eq_ignore_ascii_case("true"))
     {
         let worker_state = state.clone();
-        tokio::spawn(async move { webhooks::run_worker(worker_state).await; });
+        tokio::spawn(async move {
+            webhooks::run_worker(worker_state).await;
+        });
         let mail_state = state.clone();
-        tokio::spawn(async move { mailer::run_worker(mail_state).await; });
-        tracing::warn!("Background delivery workers are running in-process; use a dedicated worker in production");
+        tokio::spawn(async move {
+            mailer::run_worker(mail_state).await;
+        });
+        tracing::warn!(
+            "Background delivery workers are running in-process; use a dedicated worker in production"
+        );
     }
 
     let app = Router::new()
