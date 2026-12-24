@@ -14,7 +14,7 @@ use axum::{
     routing::get,
 };
 use config::Config;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{Row, postgres::PgPoolOptions};
 use std::{net::SocketAddr, time::Duration};
 use tower_http::{cors::CorsLayer, limit::RequestBodyLimitLayer, trace::TraceLayer};
 
@@ -51,6 +51,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     sqlx::query("SELECT 1").execute(&db).await?;
+    // Log a safe database fingerprint so the Render SQL console can be compared
+    // with the exact database used by this API process. Never log DATABASE_URL.
+    let db_info = sqlx::query(
+        "SELECT current_database() AS database_name, current_schema()::text AS schema_name",
+    )
+    .fetch_one(&db)
+    .await?;
+    let database_name: String = db_info.try_get("database_name")?;
+    let schema_name: Option<String> = db_info.try_get("schema_name")?;
+    tracing::info!(database = %database_name, schema = ?schema_name, "Connected to Calendar PostgreSQL database");
+
     // Apply the idempotent schema steps while holding the PostgreSQL migration lock.
     let worker_mode = std::env::args().any(|arg| arg == "--worker");
     if !worker_mode {
@@ -61,33 +72,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sqlx::query("SELECT pg_advisory_xact_lock(731904221)")
             .execute(&mut *migration_tx)
             .await?;
-        for migration in [
-            include_str!("../../../packages/database/migrations/001_initial.sql"),
-            include_str!(
-                "../../../packages/database/migrations/0002_defcomm_identity_meeting_email.sql"
-            ),
-            include_str!(
-                "../../../packages/database/migrations/0003_resend_webhook_delivery_tracking.sql"
-            ),
-            include_str!(
-                "../../../packages/database/migrations/0004_email_delivery_uncertainty.sql"
-            ),
-            include_str!(
-                "../../../packages/database/migrations/0005_remove_local_auth_storage.sql"
-            ),
-            include_str!("../../../packages/database/migrations/0006_invitations_responses.sql"),
+        for (migration_name, migration) in [
+            ("001_initial.sql", include_str!("../../../packages/database/migrations/001_initial.sql")),
+            ("0002_defcomm_identity_meeting_email.sql", include_str!("../../../packages/database/migrations/0002_defcomm_identity_meeting_email.sql")),
+            ("0003_resend_webhook_delivery_tracking.sql", include_str!("../../../packages/database/migrations/0003_resend_webhook_delivery_tracking.sql")),
+            ("0004_email_delivery_uncertainty.sql", include_str!("../../../packages/database/migrations/0004_email_delivery_uncertainty.sql")),
+            ("0005_remove_local_auth_storage.sql", include_str!("../../../packages/database/migrations/0005_remove_local_auth_storage.sql")),
+            ("0006_invitations_responses.sql", include_str!("../../../packages/database/migrations/0006_invitations_responses.sql")),
         ] {
-            sqlx::raw_sql(migration).execute(&mut *migration_tx).await?;
+            tracing::info!(migration = migration_name, "Applying database migration");
+            if let Err(error) = sqlx::raw_sql(migration)
+                .execute(&mut *migration_tx)
+                .await
+            {
+                tracing::error!(migration = migration_name, error = %error, "Database migration failed; transaction will roll back and API startup will stop");
+                return Err(Box::new(error));
+            }
+            tracing::info!(migration = migration_name, "Database migration applied");
         }
         migration_tx.commit().await?;
+        tracing::info!(database = %database_name, "Calendar database migrations committed");
     }
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let identity =
-        identity::IdentityClient::new(&config.identity_base_url, &config.identity_profile_url)?;
+    let identity = identity::IdentityClient::new(&config.identity_base_url, &config.identity_profile_url)?;
     let mailer = mailer::Mailer::new(&config.mail, http.clone())?;
     let state = AppState {
         db,
@@ -98,10 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if worker_mode {
-        tokio::join!(
-            webhooks::run_worker(state.clone()),
-            mailer::run_worker(state)
-        );
+        tokio::join!(webhooks::run_worker(state.clone()), mailer::run_worker(state));
         return Ok(());
     }
 
@@ -130,20 +138,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         && std::env::var("RUN_WEBHOOK_WORKER").is_ok_and(|value| value.eq_ignore_ascii_case("true"))
     {
         let worker_state = state.clone();
-        tokio::spawn(async move {
-            webhooks::run_worker(worker_state).await;
-        });
+        tokio::spawn(async move { webhooks::run_worker(worker_state).await; });
         let mail_state = state.clone();
-        tokio::spawn(async move {
-            mailer::run_worker(mail_state).await;
-        });
-        tracing::warn!(
-            "Background delivery workers are running in-process; use a dedicated worker in production"
-        );
+        tokio::spawn(async move { mailer::run_worker(mail_state).await; });
+        tracing::warn!("Background delivery workers are running in-process; use a dedicated worker in production");
     }
 
     let app = Router::new()
         .route("/health", get(routes::health))
+        .route("/health/ready", get(routes::readiness))
         .route("/v1", get(routes::api_info))
         .merge(routes::api_router())
         .fallback(routes::not_found)

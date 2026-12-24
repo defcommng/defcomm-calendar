@@ -102,14 +102,48 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Trigger Render API deployment
+        id: render-api
         env:
           DEPLOY_HOOK: ${{ secrets.RENDER_API_DEPLOY_HOOK_URL }}
         run: |
           if [ -n "$DEPLOY_HOOK" ]; then
-            curl --fail --silent --show-error --request POST "$DEPLOY_HOOK"
+            response="$(curl --fail --silent --show-error --request POST "$DEPLOY_HOOK")"
+            printf '%s\n' "$response"
+            echo "triggered=true" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::RENDER_API_DEPLOY_HOOK_URL is not configured; API deploy skipped."
+            echo "triggered=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Verify Render API and its database schema
+        if: steps.render-api.outputs.triggered == 'true'
+        env:
+          API_BASE_URL: ${{ secrets.RENDER_API_BASE_URL }}
+        run: |
+          if [ -z "$API_BASE_URL" ]; then
+            echo "::error::Set the RENDER_API_BASE_URL GitHub Actions secret to the API service origin, for example https://defcomm-calendar-api.onrender.com"
+            exit 1
+          fi
+          case "$API_BASE_URL" in
+            https://*) ;;
+            *) echo "::error::RENDER_API_BASE_URL must use HTTPS"; exit 1 ;;
+          esac
+          API_BASE_URL="${API_BASE_URL%/}"
+          response_file="$(mktemp)"
+          trap 'rm -f "$response_file"' EXIT
+          for attempt in $(seq 1 36); do
+            status="$(curl --silent --show-error --output "$response_file" --write-out '%{http_code}' --connect-timeout 10 --max-time 20 "$API_BASE_URL/health/ready" || true)"
+            if [ "$status" = "200" ]; then
+              echo "Render API is ready and the required invitation schema is present."
+              cat "$response_file"
+              exit 0
+            fi
+            echo "Readiness attempt $attempt/36 returned HTTP ${status:-no-response}; waiting for the API deployment and database migration."
+            sleep 10
+          done
+          echo "::error::Render API did not become ready with the required database schema. Check the API logs for the database identity and the exact migration failure."
+          cat "$response_file" || true
+          exit 1
 
       - name: Trigger Render web deployment
         env:
