@@ -44,7 +44,9 @@ impl Config {
         let session_encryption_key = get("SESSION_ENCRYPTION_KEY")?;
         let decoded_session_key = base64::engine::general_purpose::STANDARD
             .decode(&session_encryption_key)
-            .map_err(|_| "SESSION_ENCRYPTION_KEY must be a base64-encoded 32-byte key".to_owned())?;
+            .map_err(|_| {
+                "SESSION_ENCRYPTION_KEY must be a base64-encoded 32-byte key".to_owned()
+            })?;
         if decoded_session_key.len() != 32 {
             return Err("SESSION_ENCRYPTION_KEY must decode to exactly 32 bytes".into());
         }
@@ -80,7 +82,10 @@ impl Config {
             let parsed = reqwest::Url::parse(origin)
                 .map_err(|_| "WEB_ORIGIN must contain valid absolute origins".to_owned())?;
             if parsed.origin().ascii_serialization() != *origin || parsed.path() != "/" {
-                return Err("WEB_ORIGIN values must be bare origins without a path, query or fragment".into());
+                return Err(
+                    "WEB_ORIGIN values must be bare origins without a path, query or fragment"
+                        .into(),
+                );
             }
             if environment == "production" && parsed.scheme() != "https" {
                 return Err("WEB_ORIGIN must contain HTTPS origins in production".into());
@@ -104,14 +109,20 @@ impl Config {
             return Err("DefComm Identity endpoints must use HTTPS".into());
         }
         if identity_base.path().trim_end_matches('/') != "/api" {
-            return Err("DEFCOMM_IDENTITY_BASE_URL must be the DefComm account API /api base".into());
+            return Err(
+                "DEFCOMM_IDENTITY_BASE_URL must be the DefComm account API /api base".into(),
+            );
         }
         if identity_base.origin() != identity_profile.origin()
             || identity_profile.path() != "/api/user/profile"
-            || identity_base.query().is_some() || identity_profile.query().is_some()
-            || identity_base.fragment().is_some() || identity_profile.fragment().is_some()
-            || !identity_base.username().is_empty() || identity_base.password().is_some()
-            || !identity_profile.username().is_empty() || identity_profile.password().is_some()
+            || identity_base.query().is_some()
+            || identity_profile.query().is_some()
+            || identity_base.fragment().is_some()
+            || identity_profile.fragment().is_some()
+            || !identity_base.username().is_empty()
+            || identity_base.password().is_some()
+            || !identity_profile.username().is_empty()
+            || identity_profile.password().is_some()
         {
             return Err("DEFCOMM_IDENTITY_PROFILE_URL must be /api/user/profile on the configured DefComm Identity origin".into());
         }
@@ -119,15 +130,17 @@ impl Config {
             && (identity_base.host_str() != Some("backend.defcomm.ng")
                 || identity_profile.host_str() != Some("backend.defcomm.ng"))
         {
-            return Err("Production DefComm bearer verification is restricted to backend.defcomm.ng".into());
+            return Err(
+                "Production DefComm bearer verification is restricted to backend.defcomm.ng".into(),
+            );
         }
 
         let meet_base_url = env::var("DEFCOMM_MEET_BASE_URL")
             .unwrap_or_else(|_| "https://meetingsdk.defcomm.ng/api".into());
         let meet_join_base_url = env::var("DEFCOMM_MEET_JOIN_BASE_URL")
             .unwrap_or_else(|_| "https://meet.defcomm.ng".into());
-        let calendar_web_base_url = env::var("CALENDAR_WEB_BASE_URL")
-            .unwrap_or_else(|_| web_origins[0].clone());
+        let calendar_web_base_url =
+            env::var("CALENDAR_WEB_BASE_URL").unwrap_or_else(|_| web_origins[0].clone());
         let meeting_creation_enabled = match env::var("MEETING_CREATION_ENABLED") {
             Ok(value) if value.eq_ignore_ascii_case("true") => true,
             Ok(value) if value.eq_ignore_ascii_case("false") => false,
@@ -148,14 +161,20 @@ impl Config {
             if environment == "production" && parsed.scheme() != "https" {
                 return Err(format!("{key} must use HTTPS in production"));
             }
-            if !parsed.username().is_empty() || parsed.password().is_some()
-                || parsed.query().is_some() || parsed.fragment().is_some()
+            if !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
             {
-                return Err(format!("{key} must not contain credentials, a query or a URL fragment"));
+                return Err(format!(
+                    "{key} must not contain credentials, a query or a URL fragment"
+                ));
             }
         }
         if meet_base.path().trim_end_matches('/') != "/api" {
-            return Err("DEFCOMM_MEET_BASE_URL must be the DefComm Meeting Server /api base".into());
+            return Err(
+                "DEFCOMM_MEET_BASE_URL must be the DefComm Meeting Server /api base".into(),
+            );
         }
         if meet_join_base.path() != "/" {
             return Err("DEFCOMM_MEET_JOIN_BASE_URL must be a bare origin without a path".into());
@@ -168,59 +187,106 @@ impl Config {
         }
         if environment == "production" {
             if meet_base.host_str() != Some("meetingsdk.defcomm.ng") {
-                return Err("Production meeting API credentials are restricted to meetingsdk.defcomm.ng".into());
+                return Err(
+                    "Production meeting API credentials are restricted to meetingsdk.defcomm.ng"
+                        .into(),
+                );
             }
             if meet_join_base.host_str() != Some("meet.defcomm.ng") {
-                return Err("Production meeting join links are restricted to meet.defcomm.ng".into());
+                return Err(
+                    "Production meeting join links are restricted to meet.defcomm.ng".into(),
+                );
             }
-            if !web_origins.iter().any(|origin| origin == &calendar_web_origin) {
-                return Err("CALENDAR_WEB_BASE_URL must match one of the configured WEB_ORIGIN values".into());
+            if !web_origins
+                .iter()
+                .any(|origin| origin == &calendar_web_origin)
+            {
+                return Err(
+                    "CALENDAR_WEB_BASE_URL must match one of the configured WEB_ORIGIN values"
+                        .into(),
+                );
             }
         }
 
         let mail_enabled = env::var("MAIL_ENABLED")
             .unwrap_or_else(|_| "false".into())
             .eq_ignore_ascii_case("true");
-        let resend_api_key = env::var("RESEND_API_KEY").ok().filter(|value| !value.trim().is_empty());
-        let resend_webhook_secret = env::var("RESEND_WEBHOOK_SECRET").ok().filter(|value| !value.trim().is_empty());
-        if resend_webhook_secret.as_ref().is_some_and(|value| !value.starts_with("whsec_") || value.len() > 512 || value.chars().any(char::is_control)) {
-            return Err("RESEND_WEBHOOK_SECRET must be a valid Resend webhook signing secret".into());
+        let resend_api_key = env::var("RESEND_API_KEY")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let resend_webhook_secret = env::var("RESEND_WEBHOOK_SECRET")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        if resend_webhook_secret.as_ref().is_some_and(|value| {
+            !value.starts_with("whsec_") || value.len() > 512 || value.chars().any(char::is_control)
+        }) {
+            return Err(
+                "RESEND_WEBHOOK_SECRET must be a valid Resend webhook signing secret".into(),
+            );
         }
-        let mail_from_email = env::var("MAIL_FROM_EMAIL")
-            .unwrap_or_else(|_| "meetingsdk@defcomm.ng".into());
-        let mail_from_name = env::var("MAIL_FROM_NAME")
-            .unwrap_or_else(|_| "DefComm Calendar".into());
-        let mail_reply_to = env::var("MAIL_REPLY_TO").ok().filter(|value| !value.trim().is_empty());
+        let mail_from_email =
+            env::var("MAIL_FROM_EMAIL").unwrap_or_else(|_| "meetingsdk@defcomm.ng".into());
+        let mail_from_name =
+            env::var("MAIL_FROM_NAME").unwrap_or_else(|_| "DefComm Calendar".into());
+        let mail_reply_to = env::var("MAIL_REPLY_TO")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
         if mail_enabled {
             if resend_api_key.is_none() {
                 return Err("MAIL_ENABLED=true requires RESEND_API_KEY".into());
             }
-            if resend_api_key.as_ref().is_some_and(|key| key.len() > 512 || key.chars().any(char::is_control)) {
+            if resend_api_key
+                .as_ref()
+                .is_some_and(|key| key.len() > 512 || key.chars().any(char::is_control))
+            {
                 return Err("RESEND_API_KEY has an invalid format".into());
             }
-            if !valid_email(&mail_from_email) || mail_reply_to.as_ref().is_some_and(|value| !valid_email(value)) {
-                return Err("MAIL_FROM_EMAIL and MAIL_REPLY_TO must be valid email addresses".into());
+            if !valid_email(&mail_from_email)
+                || mail_reply_to
+                    .as_ref()
+                    .is_some_and(|value| !valid_email(value))
+            {
+                return Err(
+                    "MAIL_FROM_EMAIL and MAIL_REPLY_TO must be valid email addresses".into(),
+                );
             }
-            if mail_from_name.chars().any(|character| character == '\r' || character == '\n' || character.is_control()) {
+            if mail_from_name
+                .chars()
+                .any(|character| character == '\r' || character == '\n' || character.is_control())
+            {
                 return Err("MAIL_FROM_NAME must not contain control characters".into());
             }
         } else if environment == "production" {
-            return Err("MAIL_ENABLED=true and a Resend sending API key are required in production".into());
+            return Err(
+                "MAIL_ENABLED=true and a Resend sending API key are required in production".into(),
+            );
         }
 
-        let cookie_domain = env::var("COOKIE_DOMAIN").ok().filter(|value| !value.trim().is_empty());
+        let cookie_domain = env::var("COOKIE_DOMAIN")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
         if cookie_domain.as_ref().is_some_and(|domain| {
-            domain.len() > 253 || domain.starts_with('.') || domain.ends_with('.')
-                || !domain.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+            domain.len() > 253
+                || domain.starts_with('.')
+                || domain.ends_with('.')
+                || !domain
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
         }) {
-            return Err("COOKIE_DOMAIN must be a valid bare DNS suffix without a leading dot, path or port".into());
+            return Err(
+                "COOKIE_DOMAIN must be a valid bare DNS suffix without a leading dot, path or port"
+                    .into(),
+            );
         }
 
         Ok(Self {
             database_url,
             host: env::var("API_HOST").unwrap_or_else(|_| "0.0.0.0".into()),
-            port: env::var("PORT").ok().or_else(|| env::var("API_PORT").ok())
-                .and_then(|v| v.parse().ok()).unwrap_or(4100),
+            port: env::var("PORT")
+                .ok()
+                .or_else(|| env::var("API_PORT").ok())
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4100),
             web_origins,
             webhook_encryption_key,
             session_encryption_key,

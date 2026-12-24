@@ -1,4 +1,7 @@
-use crate::{AppState, auth::{AuthKind, Identity}};
+use crate::{
+    AppState,
+    auth::{AuthKind, Identity},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -17,7 +20,6 @@ pub struct MeetingRoom {
     pub join_url: String,
 }
 
-
 fn meeting_room_name(title: &str) -> String {
     let normalized = title
         .chars()
@@ -31,21 +33,28 @@ fn meeting_room_name(title: &str) -> String {
 
 fn valid_room_code(value: &str) -> bool {
     let parts: Vec<&str> = value.split('-').collect();
-    parts.len() == 3 && parts.iter().all(|part| {
-        part.len() == 4 && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    })
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| part.len() == 4 && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
 }
 
 fn parse_room(value: &Value, join_base: &str) -> Option<MeetingRoom> {
-    let code = value.pointer("/data/room_code")
+    let code = value
+        .pointer("/data/room_code")
         .or_else(|| value.get("room_code"))
         .or_else(|| value.pointer("/data/roomCode"))
         .or_else(|| value.get("roomCode"))
         .and_then(Value::as_str)
         .map(str::trim)?;
-    if !valid_room_code(code) { return None; }
-    let id = value.pointer("/data/id").or_else(|| value.get("id"))
-        .and_then(Value::as_str).and_then(|raw| Uuid::parse_str(raw).ok());
+    if !valid_room_code(code) {
+        return None;
+    }
+    let id = value
+        .pointer("/data/id")
+        .or_else(|| value.get("id"))
+        .and_then(Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok());
     Some(MeetingRoom {
         id,
         code: code.to_owned(),
@@ -61,34 +70,64 @@ async fn find_created_room(
     token: &str,
     marker: &str,
 ) -> Result<Option<MeetingRoom>, ()> {
-    let url = format!("{}/me/rooms", state.config.meet_base_url.trim_end_matches('/'));
-    let response = state.http.get(url).bearer_auth(token)
-        .header("Accept", "application/json").send().await.map_err(|_| ())?;
-    if !response.status().is_success() { return Err(()); }
+    let url = format!(
+        "{}/me/rooms",
+        state.config.meet_base_url.trim_end_matches('/')
+    );
+    let response = state
+        .http
+        .get(url)
+        .bearer_auth(token)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|_| ())?;
+    if !response.status().is_success() {
+        return Err(());
+    }
     let body: Value = response.json().await.map_err(|_| ())?;
-    let list = if body.is_array() { body.as_array() }
-        else { body.get("data").and_then(Value::as_array) }.ok_or(())?;
+    let list = if body.is_array() {
+        body.as_array()
+    } else {
+        body.get("data").and_then(Value::as_array)
+    }
+    .ok_or(())?;
     let mut matches = list.iter().filter(|room| {
-        room.get("description").and_then(Value::as_str)
+        room.get("description")
+            .and_then(Value::as_str)
             .is_some_and(|description| description.lines().any(|line| line.trim() == marker))
     });
-    let Some(first) = matches.next() else { return Ok(None); };
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
     // Multiple exact matches indicate a previous duplicate/ambiguous state.
     // Refuse to choose one silently.
-    if matches.next().is_some() { return Err(()); }
-    let id = first.get("id").and_then(Value::as_str)
+    if matches.next().is_some() {
+        return Err(());
+    }
+    let id = first
+        .get("id")
+        .and_then(Value::as_str)
         .and_then(|raw| Uuid::parse_str(raw).ok());
-    let code = first.get("room_code").and_then(Value::as_str)
+    let code = first
+        .get("room_code")
+        .and_then(Value::as_str)
         .or_else(|| first.get("roomCode").and_then(Value::as_str))
-        .map(str::trim).ok_or(())?;
-    if !valid_room_code(code) { return Err(()); }
+        .map(str::trim)
+        .ok_or(())?;
+    if !valid_room_code(code) {
+        return Err(());
+    }
     Ok(Some(MeetingRoom {
         id,
         code: code.to_owned(),
-        join_url: format!("{}/join?roomCode={}", state.config.meet_join_base_url.trim_end_matches('/'), code),
+        join_url: format!(
+            "{}/join?roomCode={}",
+            state.config.meet_join_base_url.trim_end_matches('/'),
+            code
+        ),
     }))
 }
-
 
 /// Reconciles an existing room by its unique Calendar event marker. This method
 /// never creates a room; it is safe to call after a timeout or database write
@@ -99,10 +138,18 @@ pub async fn reconcile_room(
     event_id: Uuid,
 ) -> Result<Option<MeetingRoom>, MeetingFailure> {
     if identity.kind != AuthKind::Defcomm {
-        return Err(MeetingFailure { uncertain: false, message: "Meeting reconciliation requires a verified DefComm account." });
+        return Err(MeetingFailure {
+            uncertain: false,
+            message: "Meeting reconciliation requires a verified DefComm account.",
+        });
     }
-    let token = identity.upstream_access_token.as_deref()
-        .ok_or(MeetingFailure { uncertain: false, message: "The verified DefComm account session is unavailable. Please sign in again." })?;
+    let token = identity
+        .upstream_access_token
+        .as_deref()
+        .ok_or(MeetingFailure {
+            uncertain: false,
+            message: "The verified DefComm account session is unavailable. Please sign in again.",
+        })?;
     let marker = format!("[defcomm-calendar-event:{event_id}]");
     find_created_room(state, token, &marker).await.map_err(|_| MeetingFailure {
         uncertain: true,
@@ -113,30 +160,57 @@ pub async fn reconcile_room(
 /// Read the Meeting Server's own customer subscription before Calendar commits
 /// an event with a requested meeting. The Meeting Server remains authoritative:
 /// POST /rooms performs its normal entitlement enforcement again.
-pub async fn require_active_subscription(state: &AppState, identity: &Identity) -> Result<(), MeetingFailure> {
+pub async fn require_active_subscription(
+    state: &AppState,
+    identity: &Identity,
+) -> Result<(), MeetingFailure> {
     if identity.kind != AuthKind::Defcomm {
-        return Err(MeetingFailure { uncertain: false, message: "A verified DefComm account is required to check meeting subscription access." });
+        return Err(MeetingFailure {
+            uncertain: false,
+            message: "A verified DefComm account is required to check meeting subscription access.",
+        });
     }
     let token = identity.upstream_access_token.as_deref().ok_or(MeetingFailure { uncertain: false, message: "Your DefComm session is unavailable. Sign in again before creating a meeting." })?;
-    let url = format!("{}/billing/subscription", state.config.meet_base_url.trim_end_matches('/'));
+    let url = format!(
+        "{}/billing/subscription",
+        state.config.meet_base_url.trim_end_matches('/')
+    );
     let response = state.http.get(url).bearer_auth(token).header("Accept", "application/json").send().await
         .map_err(|_| MeetingFailure { uncertain: true, message: "Calendar could not check your DefComm Meeting subscription. No event was created; please try again." })?;
     if !response.status().is_success() {
-        return Err(MeetingFailure { uncertain: response.status().is_server_error() || response.status().is_redirection(), message: "DefComm Meeting could not confirm an active subscription. No event was created; check your Meeting account and try again." });
+        return Err(MeetingFailure {
+            uncertain: response.status().is_server_error() || response.status().is_redirection(),
+            message: "DefComm Meeting could not confirm an active subscription. No event was created; check your Meeting account and try again.",
+        });
     }
     let body: Value = response.json().await.map_err(|_| MeetingFailure { uncertain: true, message: "DefComm Meeting returned an unreadable subscription response. No event was created." })?;
     let sub = body.get("subscription").filter(|v| !v.is_null());
-    let Some(sub) = sub else { return Err(MeetingFailure { uncertain: false, message: "An active DefComm Meeting subscription or trial is required before creating an event with a meeting link." }); };
+    let Some(sub) = sub else {
+        return Err(MeetingFailure {
+            uncertain: false,
+            message: "An active DefComm Meeting subscription or trial is required before creating an event with a meeting link.",
+        });
+    };
     let status = sub.get("status").and_then(Value::as_str).unwrap_or("");
     let now = chrono::Utc::now();
-    let parse_time = |key: &str| sub.get(key).and_then(Value::as_str).and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()).map(|v| v.with_timezone(&chrono::Utc));
+    let parse_time = |key: &str| {
+        sub.get(key)
+            .and_then(Value::as_str)
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .map(|v| v.with_timezone(&chrono::Utc))
+    };
     let entitled = match status {
         "trialing" => parse_time("trial_ends_at").is_some_and(|end| end > now),
         "active" => parse_time("current_period_ends_at").map_or(true, |end| end > now),
         "past_due" => parse_time("grace_ends_at").is_some_and(|end| end > now),
         _ => false,
     };
-    if !entitled { return Err(MeetingFailure { uncertain: false, message: "Your DefComm Meeting subscription is not currently active. Activate or renew your subscription before creating a meeting." }); }
+    if !entitled {
+        return Err(MeetingFailure {
+            uncertain: false,
+            message: "Your DefComm Meeting subscription is not currently active. Activate or renew your subscription before creating a meeting.",
+        });
+    }
     Ok(())
 }
 
@@ -152,10 +226,18 @@ pub async fn create_room(
     description: Option<&str>,
 ) -> Result<MeetingRoom, MeetingFailure> {
     if identity.kind != AuthKind::Defcomm {
-        return Err(MeetingFailure { uncertain: false, message: "Creating a DefComm Meeting requires an authenticated DefComm account." });
+        return Err(MeetingFailure {
+            uncertain: false,
+            message: "Creating a DefComm Meeting requires an authenticated DefComm account.",
+        });
     }
-    let token = identity.upstream_access_token.as_deref()
-        .ok_or(MeetingFailure { uncertain: false, message: "The verified DefComm account session is unavailable. Please sign in again." })?;
+    let token = identity
+        .upstream_access_token
+        .as_deref()
+        .ok_or(MeetingFailure {
+            uncertain: false,
+            message: "The verified DefComm account session is unavailable. Please sign in again.",
+        })?;
     let marker = format!("[defcomm-calendar-event:{event_id}]");
     let full_description = match description.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => format!("{value}\n\n{marker}"),
@@ -170,14 +252,22 @@ pub async fn create_room(
     let response = match response {
         Ok(response) if response.status().is_success() => response,
         Ok(response) if !response.status().is_server_error() => {
-            return Err(MeetingFailure { uncertain: false, message: "The Meeting Server rejected room creation. Check your DefComm session and meeting entitlement." });
+            return Err(MeetingFailure {
+                uncertain: false,
+                message: "The Meeting Server rejected room creation. Check your DefComm session and meeting entitlement.",
+            });
         }
         Ok(_) | Err(_) => {
             // The POST may have committed remotely before the response was lost.
             // Query the authenticated user's rooms for the unique event marker.
             match find_created_room(state, token, &marker).await {
                 Ok(Some(room)) => return Ok(room),
-                _ => return Err(MeetingFailure { uncertain: true, message: "The Meeting Server's room-creation result is uncertain. Calendar checked the organizer's room list but could not safely identify one room. Do not create another meeting until this event is reconciled." }),
+                _ => {
+                    return Err(MeetingFailure {
+                        uncertain: true,
+                        message: "The Meeting Server's room-creation result is uncertain. Calendar checked the organizer's room list but could not safely identify one room. Do not create another meeting until this event is reconciled.",
+                    });
+                }
             }
         }
     };
@@ -186,7 +276,12 @@ pub async fn create_room(
         Ok(body) => body,
         Err(_) => match find_created_room(state, token, &marker).await {
             Ok(Some(room)) => return Ok(room),
-            _ => return Err(MeetingFailure { uncertain: true, message: "The Meeting Server response could not be read. Calendar checked the organizer's room list but could not safely identify one room." }),
+            _ => {
+                return Err(MeetingFailure {
+                    uncertain: true,
+                    message: "The Meeting Server response could not be read. Calendar checked the organizer's room list but could not safely identify one room.",
+                });
+            }
         },
     };
     parse_room(&body, &state.config.meet_join_base_url)
@@ -217,8 +312,12 @@ mod tests {
 
     #[test]
     fn room_response_uses_trusted_join_origin() {
-        let value = json!({"id":"00000000-0000-0000-0000-000000000001","room_code":"abcd-efgh-ijkl"});
+        let value =
+            json!({"id":"00000000-0000-0000-0000-000000000001","room_code":"abcd-efgh-ijkl"});
         let room = parse_room(&value, "https://meet.defcomm.ng/").unwrap();
-        assert_eq!(room.join_url, "https://meet.defcomm.ng/join?roomCode=abcd-efgh-ijkl");
+        assert_eq!(
+            room.join_url,
+            "https://meet.defcomm.ng/join?roomCode=abcd-efgh-ijkl"
+        );
     }
 }
