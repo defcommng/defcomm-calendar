@@ -91,3 +91,10 @@ Rust/Axum/Tokio provides a low-overhead asynchronous HTTP runtime. SQLx uses a b
 - iCalendar import/export and CalDAV are not yet implemented.
 - Email invitations, event updates/cancellations and user-requested test messages use a transactional Resend outbox. Verified Resend delivery webhooks update delivery, bounce and complaint state. Calendar reminders beyond event invitations/updates are not yet implemented.
 - Network-level outbound allow/deny policy remains required as defence in depth for webhook egress; application checks cannot replace host firewall policy.
+
+
+## Invitations, attendee responses and calendar export
+
+Calendar sharing invitations are stored separately from active `calendar_members`. The recipient must authenticate with the matching DefComm Identity email and explicitly accept before membership is granted. Event attendees are linked to an existing Calendar identity by normalized email; when an invitee first signs in, pending attendee records are linked to the verified identity. An attendee can accept, decline or tentatively accept. Accepted/tentative invitations are included in the invitee's event feed without granting access to the organizer's entire calendar. Authorized users can export a single event as iCalendar (`.ics`) or open Google Calendar/Outlook compose links.
+
+When an event requests a DefComm Meeting link, Calendar first reads the authenticated user's subscription from the Meeting Server's `/api/billing/subscription` endpoint. It accepts an unexpired `trialing` or `active` subscription, or an unexpired `past_due` grace period. The Meeting Server still enforces entitlement again on `POST /api/rooms`; Calendar does not treat its preflight as an entitlement grant.

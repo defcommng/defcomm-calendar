@@ -1,0 +1,29 @@
+DefComm Calendar invitations, event responses, meeting entitlement and mobile update
+
+Apply
+1. Extract this archive into the root of the DefComm Calendar repository.
+2. Allow the included files to overwrite existing files.
+3. Review `git diff --check` and `git status`.
+4. Build/test the Rust API and web app before pushing.
+5. Push the commit to the branch connected to your Render Blueprint. Render will rebuild the API and web services.
+
+Database
+- The API startup migration list now includes `0006_invitations_responses.sql`.
+- The migration is additive: it adds calendar invitation records, attendee response timestamps/indexes, and allows the new calendar invitation email template.
+- Do not manually rerun or delete earlier migrations. Keep a database backup before deploying schema changes.
+
+Render settings
+- Keep the existing SESSION_ENCRYPTION_KEY and WEBHOOK_ENCRYPTION_KEY unchanged. Rotating the session key invalidates existing sessions.
+- MAIL_ENABLED must be true and RESEND_API_KEY configured/verified for invitation emails to send. The existing in-process worker setting on Render QA must remain enabled for email delivery.
+- MEETING_CREATION_ENABLED must be true only when intentionally testing real DefComm Meeting room creation. Calendar now checks the user's subscription through the Meeting Server before saving an event with a meeting link. An unexpired trial, active subscription, or active past-due grace period qualifies; the Meeting Server still enforces entitlement again when creating the room.
+
+Implemented
+- Invite people to shared calendars, including people who have not signed up yet. The recipient must sign in with the exact invited DefComm email and accept before membership is granted.
+- Event invitations are linked to a verified DefComm account by normalized email at sign-in. Recipients can accept, decline or tentatively accept. Accepted/tentative events appear in their own calendar feed.
+- Calendar sharing and event invitation panels; invitation deep links preserve their destination through sign-in.
+- Per-event iCalendar (.ics), Google Calendar and Outlook add-to-calendar links.
+- Mobile navigation drawer and responsive calendar layout.
+- New webhook events: calendar.member_joined, calendar.invitation_declined, event.attendee_responded.
+
+Validation note
+The web TypeScript/TSX files were syntax-transpiled and the OpenAPI YAML parsed successfully. A Rust Cargo build and live Render integration test were not run in this environment; run the project's checks before deployment.

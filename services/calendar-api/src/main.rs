@@ -67,6 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             include_str!("../../../packages/database/migrations/0003_resend_webhook_delivery_tracking.sql"),
             include_str!("../../../packages/database/migrations/0004_email_delivery_uncertainty.sql"),
             include_str!("../../../packages/database/migrations/0005_remove_local_auth_storage.sql"),
+            include_str!("../../../packages/database/migrations/0006_invitations_responses.sql"),
         ] {
             sqlx::raw_sql(migration)
                 .execute(&mut *migration_tx)

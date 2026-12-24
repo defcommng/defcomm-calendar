@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: DefComm Calendar API
   version: 1.0.0
-  description: REST API for calendars, events, access sharing, free/busy availability, developer API keys and signed webhooks.
+  description: REST API for calendars, invitations, event responses, free/busy availability, developer API keys and signed webhooks.
 servers:
   - url: http://localhost:4100
     description: Local development
@@ -116,7 +116,7 @@ paths:
       responses:
         '200': { description: Members }
     post:
-      summary: Add an existing DefComm Calendar user as editor or viewer
+      summary: Invite an email address to a shared calendar as editor or viewer
       parameters:
         - in: path
           name: id
@@ -133,7 +133,32 @@ paths:
                 email: { type: string, format: email }
                 role: { type: string, enum: [editor, viewer] }
       responses:
-        '201': { description: Member added }
+        '201': { description: Invitation created and email queued; recipient must sign in with the invited DefComm email and accept }
+  /v1/invitations:
+    get:
+      summary: List pending calendar-sharing and event invitations for the signed-in DefComm email
+      responses:
+        '200': { description: Pending invitations }
+  /v1/calendar-invitations/{id}/respond:
+    post:
+      summary: Accept or decline a shared-calendar invitation
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [response]
+              properties:
+                response: { type: string, enum: [accepted, declined] }
+      responses:
+        '200': { description: Invitation response recorded; accepted calendars become visible to the user }
+        '404': { description: Invitation does not belong to this DefComm email or has expired }
   /v1/events:
     get:
       summary: List events across accessible calendars
@@ -161,6 +186,8 @@ paths:
             schema: { $ref: '#/components/schemas/CreateEventInput' }
       responses:
         '201': { description: Event created }
+        '402': { description: An active DefComm Meeting subscription or unexpired trial is required when createMeetLink is true }
+        '503': { description: Meeting subscription could not be verified; event was not created }
   /v1/events/{id}:
     parameters:
       - in: path
@@ -179,6 +206,37 @@ paths:
       summary: Delete an event
       responses:
         '204': { description: Event deleted }
+  /v1/events/{id}/response:
+    post:
+      summary: Accept, decline or tentatively accept an event invitation
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [response]
+              properties:
+                response: { type: string, enum: [accepted, declined, tentative] }
+      responses:
+        '200': { description: Attendee response recorded; accepted or tentative events appear in the invitee's event feed }
+        '404': { description: Event invitation not found for this account }
+  /v1/events/{id}/ics:
+    get:
+      summary: Download an authorized event as an iCalendar file
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: iCalendar file, content type text/calendar }
+        '404': { description: Event is not accessible to this account }
   /v1/events/{id}/meeting/reconcile:
     post:
       summary: Reconcile an existing DefComm Meeting room for an event

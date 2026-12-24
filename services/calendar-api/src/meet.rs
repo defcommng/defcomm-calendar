@@ -110,6 +110,36 @@ pub async fn reconcile_room(
     })
 }
 
+/// Read the Meeting Server's own customer subscription before Calendar commits
+/// an event with a requested meeting. The Meeting Server remains authoritative:
+/// POST /rooms performs its normal entitlement enforcement again.
+pub async fn require_active_subscription(state: &AppState, identity: &Identity) -> Result<(), MeetingFailure> {
+    if identity.kind != AuthKind::Defcomm {
+        return Err(MeetingFailure { uncertain: false, message: "A verified DefComm account is required to check meeting subscription access." });
+    }
+    let token = identity.upstream_access_token.as_deref().ok_or(MeetingFailure { uncertain: false, message: "Your DefComm session is unavailable. Sign in again before creating a meeting." })?;
+    let url = format!("{}/billing/subscription", state.config.meet_base_url.trim_end_matches('/'));
+    let response = state.http.get(url).bearer_auth(token).header("Accept", "application/json").send().await
+        .map_err(|_| MeetingFailure { uncertain: true, message: "Calendar could not check your DefComm Meeting subscription. No event was created; please try again." })?;
+    if !response.status().is_success() {
+        return Err(MeetingFailure { uncertain: response.status().is_server_error() || response.status().is_redirection(), message: "DefComm Meeting could not confirm an active subscription. No event was created; check your Meeting account and try again." });
+    }
+    let body: Value = response.json().await.map_err(|_| MeetingFailure { uncertain: true, message: "DefComm Meeting returned an unreadable subscription response. No event was created." })?;
+    let sub = body.get("subscription").filter(|v| !v.is_null());
+    let Some(sub) = sub else { return Err(MeetingFailure { uncertain: false, message: "An active DefComm Meeting subscription or trial is required before creating an event with a meeting link." }); };
+    let status = sub.get("status").and_then(Value::as_str).unwrap_or("");
+    let now = chrono::Utc::now();
+    let parse_time = |key: &str| sub.get(key).and_then(Value::as_str).and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()).map(|v| v.with_timezone(&chrono::Utc));
+    let entitled = match status {
+        "trialing" => parse_time("trial_ends_at").is_some_and(|end| end > now),
+        "active" => parse_time("current_period_ends_at").map_or(true, |end| end > now),
+        "past_due" => parse_time("grace_ends_at").is_some_and(|end| end > now),
+        _ => false,
+    };
+    if !entitled { return Err(MeetingFailure { uncertain: false, message: "Your DefComm Meeting subscription is not currently active. Activate or renew your subscription before creating a meeting." }); }
+    Ok(())
+}
+
 /// Creates a personal/user-owned room with the organizer's actual DefComm
 /// account token. The Meeting Server verifies the opaque Sanctum bearer at
 /// `/user/profile`, derives ownership from `user_enid`, applies its own billing

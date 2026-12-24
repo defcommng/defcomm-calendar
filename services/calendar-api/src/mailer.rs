@@ -152,6 +152,27 @@ pub async fn enqueue_for_attendees(
     Ok(())
 }
 
+
+pub async fn enqueue_calendar_invitation(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    recipient_email: &str,
+    payload: Value,
+) -> Result<(), ApiError> {
+    let email = recipient_email.trim().to_ascii_lowercase();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+        .bind(owner_id).execute(&mut **tx).await?;
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM email_outbox WHERE owner_id=$1 AND created_at>=now()-interval '24 hours'")
+        .bind(owner_id).fetch_one(&mut **tx).await?;
+    if queued >= 1000 {
+        return Err(ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "CALENDAR_INVITATION_DAILY_LIMIT", "This account has reached the daily invitation email limit. Try again later."));
+    }
+    let key = format!("calendar-invite:{}:{}", payload.get("calendarUrl").and_then(Value::as_str).unwrap_or(""), email);
+    sqlx::query("INSERT INTO email_outbox(owner_id,event_id,idempotency_key,recipient_email,recipient_name,template_key,payload) VALUES($1,NULL,$2,$3,NULL,'calendar_invitation',$4) ON CONFLICT(idempotency_key) DO NOTHING")
+        .bind(owner_id).bind(key).bind(email).bind(SqlJson(payload)).execute(&mut **tx).await?;
+    Ok(())
+}
+
 pub async fn enqueue_test_email(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: Uuid,
@@ -180,7 +201,7 @@ fn json_string(value: &Value, key: &str) -> String {
 }
 
 fn render_template(template: &str, payload: &Value) -> Result<(String, String, String), String> {
-    let title = json_string(payload, "title");
+    let title = if template == "calendar_invitation" { json_string(payload, "calendarName") } else { json_string(payload, "title") };
     let description = json_string(payload, "description");
     let location = json_string(payload, "location");
     let start = json_string(payload, "startsAt");
@@ -207,6 +228,11 @@ fn render_template(template: &str, payload: &Value) -> Result<(String, String, S
             "Event cancelled".to_owned(),
             format!("The event {title} has been cancelled."),
         ),
+        "calendar_invitation" => (
+            format!("You're invited to {} on DefComm Calendar", json_string(payload, "calendarName")),
+            "Calendar invitation".to_owned(),
+            format!("{} invited you to access the {} calendar as a {}.", json_string(payload, "inviterName"), json_string(payload, "calendarName"), json_string(payload, "role")),
+        ),
         "email_test" => (
             "DefComm Calendar email delivery test".to_owned(),
             "Email delivery is connected".to_owned(),
@@ -227,7 +253,7 @@ fn render_template(template: &str, payload: &Value) -> Result<(String, String, S
     if !location.is_empty() { details.push(format!("Location: {location}")); }
     if !description.is_empty() { details.push(format!("Details: {description}")); }
     if !meeting_url.is_empty() { details.push(format!("Join the meeting: {meeting_url}")); }
-    if !calendar_url.is_empty() { details.push(format!("Open your calendar: {calendar_url}")); }
+    if !calendar_url.is_empty() { details.push(format!("Open your calendar or accept the invitation: {calendar_url}")); }
 
     let text = format!("{heading}\n\n{intro}\n\nEvent: {title}\n{}\n\n— {app_name}", details.join("\n"));
     let mut html_details = String::new();
@@ -246,11 +272,13 @@ fn render_template(template: &str, payload: &Value) -> Result<(String, String, S
     }
     if !calendar_url.is_empty() && calendar_url.starts_with("https://") && calendar_url.len() <= 2048 {
         let safe_url = escape_html(&calendar_url);
-        html_details.push_str(&format!("<p><a href=\"{safe_url}\">Open DefComm Calendar</a></p>"));
+        let link_label = if template == "calendar_invitation" { "Review calendar invitation" } else { "Open DefComm Calendar" };
+        html_details.push_str(&format!("<p><a href=\"{safe_url}\">{link_label}</a></p>"));
     }
+    let footer = if template == "calendar_invitation" { "You're receiving this because someone invited this email address to a shared DefComm Calendar." } else { "You're receiving this because your email address was added to a DefComm Calendar event." };
     let html = format!(
-        "<!doctype html><html><body style=\"margin:0;background:#f4f6f8;padding:32px;font-family:Arial,sans-serif;color:#20242b\"><table role=\"presentation\" style=\"max-width:620px;margin:auto;background:#fff;border-radius:12px;padding:28px;width:100%\"><tr><td><p style=\"font-weight:700;color:#3e552c\">{app_name}</p><h1 style=\"font-size:24px\">{}</h1><p>{}</p><h2 style=\"font-size:18px\">{}</h2>{}<hr style=\"border:0;border-top:1px solid #e7eaee;margin:24px 0\"><p style=\"font-size:12px;color:#68717d\">You're receiving this because your email address was added to a DefComm Calendar event.</p></td></tr></table></body></html>",
-        escape_html(&heading), escape_html(&intro), escape_html(&title), html_details
+        "<!doctype html><html><body style=\"margin:0;background:#f4f6f8;padding:32px;font-family:Arial,sans-serif;color:#20242b\"><table role=\"presentation\" style=\"max-width:620px;margin:auto;background:#fff;border-radius:12px;padding:28px;width:100%\"><tr><td><p style=\"font-weight:700;color:#3e552c\">{app_name}</p><h1 style=\"font-size:24px\">{}</h1><p>{}</p><h2 style=\"font-size:18px\">{}</h2>{}<hr style=\"border:0;border-top:1px solid #e7eaee;margin:24px 0\"><p style=\"font-size:12px;color:#68717d\">{}</p></td></tr></table></body></html>",
+        escape_html(&heading), escape_html(&intro), escape_html(&title), html_details, escape_html(footer)
     );
     Ok((subject, text, html))
 }

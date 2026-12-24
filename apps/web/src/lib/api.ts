@@ -39,6 +39,12 @@ export type CalendarEvent = {
     | "failed"
     | "needs_reconciliation";
   attendees?: { id: string; email: string; name?: string; response: string }[];
+  isInvitation?: boolean;
+  invitationResponse?: string | null;
+};
+export type CalendarInvitations = {
+  calendar: { id: string; calendarId: string; calendarName: string; email: string; role: string; status: string; createdAt: string }[];
+  events: { id: string; eventId: string; title: string; startsAt: string; endsAt: string; timezone: string; calendarName: string; organizerName: string; response: string; meetingUrl?: string | null }[];
 };
 
 export class ApiError extends Error {
@@ -136,11 +142,18 @@ export const api = {
   logout: () => rawRequest("/v1/auth/logout", { method: "POST" }, false),
   me: () => rawRequest<{ data: ApiUser }>("/v1/auth/me"),
   calendars: () => rawRequest<{ data: Calendar[] }>("/v1/calendars"),
+  invitations: () => rawRequest<{ data: CalendarInvitations }>("/v1/invitations"),
+  respondCalendarInvitation: (id: string, response: "accepted" | "declined") => rawRequest(`/v1/calendar-invitations/${id}/respond`, { method: "POST", body: JSON.stringify({ response }) }),
+  respondEventInvitation: (id: string, response: "accepted" | "declined" | "tentative") => rawRequest(`/v1/events/${id}/response`, { method: "POST", body: JSON.stringify({ response }) }),
+  eventIcsUrl: (id: string) => `${API_URL}/v1/events/${id}/ics`,
+  eventsForUser: (from: Date, to: Date) => { const params = new URLSearchParams({ from: from.toISOString(), to: to.toISOString() }); return rawRequest<{data:CalendarEvent[]}>(`/v1/events?${params}`); },
   createCalendar: (data: { name: string; timezone: string; color: string }) =>
     rawRequest<{ data: Calendar }>("/v1/calendars", {
       method: "POST",
       body: JSON.stringify(data),
     }),
+  calendarMembers: (id: string) => rawRequest<{data:{id:string;name?:string|null;email:string;role:string;status?:string;createdAt?:string}[]}>(`/v1/calendars/${id}/members`),
+  addCalendarMember: (id: string, email: string, role: "viewer" | "editor") => rawRequest(`/v1/calendars/${id}/members`, { method: "POST", body: JSON.stringify({ email, role }) }),
   events: (calendarId: string, from: Date, to: Date) => {
     const params = new URLSearchParams({
       calendarId,

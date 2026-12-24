@@ -91,6 +91,10 @@ pub fn api_router() -> Router<AppState> {
             "/v1/calendars/{id}/members/{user_id}",
             axum::routing::delete(remove_member),
         )
+        .route("/v1/invitations", get(list_invitations))
+        .route("/v1/calendar-invitations/{id}/respond", post(respond_calendar_invitation))
+        .route("/v1/events/{id}/response", post(respond_event_invitation))
+        .route("/v1/events/{id}/ics", get(download_event_ics))
         .route(
             "/v1/calendars/{id}/availability-rules",
             get(get_availability_rules).put(put_availability_rules),
@@ -317,6 +321,10 @@ async fn login(
         }
         return Err(error);
     }
+    // Link event invitations to this verified DefComm account by exact normalized email.
+    // This makes pending invitations available after the invitee signs in.
+    sqlx::query("UPDATE event_attendees SET user_id=$1 WHERE user_id IS NULL AND lower(email)=lower($2)")
+        .bind(user_id).bind(&profile.email).execute(&state.db).await?;
     let session_cookie = match auth::create_session(&state, &access_token).await {
         Ok(cookie) => cookie,
         Err(error) => {
@@ -562,7 +570,7 @@ async fn list_members(
     let identity = require_scope(&headers, &state, "calendar:read").await?;
     let id = parse_uuid(&raw, "Invalid calendar ID")?;
     assert_calendar_role(&state, id, identity.user_id, &["owner", "editor", "viewer"]).await?;
-    let values:SqlJson<Value>=sqlx::query_scalar("SELECT COALESCE(json_agg(json_build_object('id',u.id,'name',u.name,'email',u.email,'role',cm.role,'created_at',cm.created_at) ORDER BY cm.created_at),'[]'::json) FROM calendar_members cm JOIN users u ON u.id=cm.user_id WHERE cm.calendar_id=$1").bind(id).fetch_one(&state.db).await?;
+    let values:SqlJson<Value>=sqlx::query_scalar("SELECT COALESCE(json_agg(x.item ORDER BY x.created_at),'[]'::json) FROM (SELECT json_build_object('id',u.id,'name',u.name,'email',u.email,'role',cm.role,'status','accepted','createdAt',cm.created_at) AS item,cm.created_at FROM calendar_members cm JOIN users u ON u.id=cm.user_id WHERE cm.calendar_id=$1 UNION ALL SELECT json_build_object('id',ci.id,'name',NULL,'email',ci.email,'role',ci.role,'status',ci.status,'createdAt',ci.created_at),ci.created_at FROM calendar_invitations ci WHERE ci.calendar_id=$1 AND ci.status='pending') x").bind(id).fetch_one(&state.db).await?;
     Ok(data_response(values.0))
 }
 #[derive(Deserialize)]
@@ -587,25 +595,26 @@ async fn add_member(
             "VALIDATION_ERROR",
         ));
     }
-    let user_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email=$1")
-        .bind(email)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| {
-            ApiError::not_found(
-                "User must create a DefComm Calendar account before being added",
-                "USER_NOT_FOUND",
-            )
-        })?;
-    if user_id == identity.user_id {
-        return Err(ApiError::conflict(
-            "The calendar owner already has owner access",
-            "OWNER_ALREADY_MEMBER",
-        ));
+    if email == identity.email.to_ascii_lowercase() {
+        return Err(ApiError::conflict("The calendar owner already has owner access", "OWNER_ALREADY_MEMBER"));
     }
-    let row=sqlx::query("INSERT INTO calendar_members(calendar_id,user_id,role) VALUES($1,$2,$3::calendar_role) ON CONFLICT(calendar_id,user_id) DO UPDATE SET role=EXCLUDED.role RETURNING calendar_id,user_id,role")
-        .bind(id).bind(user_id).bind(role).fetch_one(&state.db).await?;
-    Ok((StatusCode::CREATED,envelope(json!({"calendar_id":row.try_get::<Uuid,_>("calendar_id").map_err(|_|ApiError::internal())?,"user_id":row.try_get::<Uuid,_>("user_id").map_err(|_|ApiError::internal())?,"role":row.try_get::<String,_>("role").map_err(|_|ApiError::internal())?}))).into_response())
+    let existing_member: Option<Uuid> = sqlx::query_scalar("SELECT cm.user_id FROM calendar_members cm JOIN users u ON u.id=cm.user_id WHERE cm.calendar_id=$1 AND lower(u.email)=lower($2) LIMIT 1")
+        .bind(id).bind(&email).fetch_optional(&state.db).await?;
+    if let Some(user_id) = existing_member {
+        sqlx::query("UPDATE calendar_members SET role=$3::calendar_role WHERE calendar_id=$1 AND user_id=$2")
+            .bind(id).bind(user_id).bind(&role).execute(&state.db).await?;
+        return Ok((StatusCode::OK,envelope(json!({"userId":user_id,"email":email,"role":role,"status":"accepted"}))).into_response());
+    }
+    let calendar_name: String = sqlx::query_scalar("SELECT name FROM calendars WHERE id=$1")
+        .bind(id).fetch_one(&state.db).await?;
+    let proposed_id = Uuid::new_v4();
+    let mut tx = state.db.begin().await?;
+    let invitation_id: Uuid = sqlx::query_scalar("INSERT INTO calendar_invitations(id,calendar_id,invited_by,email,role,status,expires_at) VALUES($1,$2,$3,$4,$5::calendar_role,'pending',now()+interval '30 days') ON CONFLICT(calendar_id,email) DO UPDATE SET invited_by=EXCLUDED.invited_by,role=EXCLUDED.role,status='pending',expires_at=now()+interval '30 days',accepted_by=NULL,accepted_at=NULL,updated_at=now() RETURNING id")
+        .bind(proposed_id).bind(id).bind(identity.user_id).bind(&email).bind(&role).fetch_one(&mut *tx).await?;
+    let invitation_url = format!("{}/calendar?invitation={invitation_id}", state.config.calendar_web_base_url.trim_end_matches('/'));
+    mailer::enqueue_calendar_invitation(&mut tx, identity.user_id, &email, json!({"calendarName":calendar_name,"inviterName":identity.name,"role":role.clone(),"calendarUrl":invitation_url})) .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED,envelope(json!({"invitationId":invitation_id,"email":email,"role":role,"status":"pending","message":"Invitation queued. The recipient can accept it after signing in with this email address."}))).into_response())
 }
 async fn remove_member(
     State(state): State<AppState>,
@@ -630,6 +639,83 @@ async fn remove_member(
     .execute(&state.db)
     .await?;
     Ok(empty_response())
+}
+
+// ---------- Invitations ----------
+async fn list_invitations(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let identity = require_scope(&headers, &state, "calendar:read").await?;
+    let calendar: SqlJson<Value> = sqlx::query_scalar(
+        "SELECT COALESCE(json_agg(json_build_object('id',ci.id,'type','calendar','calendarId',ci.calendar_id,'calendarName',c.name,'email',ci.email,'role',ci.role,'status',ci.status,'createdAt',ci.created_at,'expiresAt',ci.expires_at) ORDER BY ci.created_at DESC),'[]'::json) FROM calendar_invitations ci JOIN calendars c ON c.id=ci.calendar_id WHERE lower(ci.email)=lower($1) AND ci.status='pending' AND ci.expires_at>now()"
+    ).bind(&identity.email).fetch_one(&state.db).await?;
+    let events: SqlJson<Value> = sqlx::query_scalar(
+        "SELECT COALESCE(json_agg(json_build_object('id',a.id,'type','event','eventId',e.id,'title',e.title,'description',e.description,'location',e.location,'startsAt',e.starts_at,'endsAt',e.ends_at,'timezone',e.timezone,'calendarId',e.calendar_id,'calendarName',c.name,'organizerName',u.name,'response',a.response,'meetingUrl',e.conference_url,'createdAt',a.created_at) ORDER BY e.starts_at),'[]'::json) FROM event_attendees a JOIN calendar_events e ON e.id=a.event_id JOIN calendars c ON c.id=e.calendar_id JOIN users u ON u.id=e.organizer_id WHERE a.user_id=$1 AND a.response='needs_action' AND e.status<>'cancelled'"
+    ).bind(identity.user_id).fetch_one(&state.db).await?;
+    Ok(data_response(json!({"calendar":calendar.0,"events":events.0})))
+}
+
+#[derive(Deserialize)]
+struct InvitationResponse { response: String }
+
+async fn respond_calendar_invitation(State(state): State<AppState>, headers: HeaderMap, Path(raw): Path<String>, Json(input): Json<InvitationResponse>) -> Result<Response, ApiError> {
+    let identity = require_scope(&headers, &state, "calendar:read").await?;
+    let id = parse_uuid(&raw, "Invalid invitation ID")?;
+    if !matches!(input.response.as_str(), "accepted" | "declined") { return Err(ApiError::bad("Response must be accepted or declined", "INVALID_INVITATION_RESPONSE")); }
+    let mut tx = state.db.begin().await?;
+    let invitation = sqlx::query("SELECT calendar_id,role FROM calendar_invitations WHERE id=$1 AND lower(email)=lower($2) AND status='pending' AND expires_at>now() FOR UPDATE")
+        .bind(id).bind(&identity.email).fetch_optional(&mut *tx).await?.ok_or_else(|| ApiError::not_found("Invitation not found or no longer available for this account", "INVITATION_NOT_FOUND"))?;
+    let calendar_id: Uuid = invitation.try_get("calendar_id").map_err(|_|ApiError::internal())?;
+    let role: String = invitation.try_get("role").map_err(|_|ApiError::internal())?;
+    if input.response == "accepted" {
+        sqlx::query("INSERT INTO calendar_members(calendar_id,user_id,role) VALUES($1,$2,$3::calendar_role) ON CONFLICT(calendar_id,user_id) DO UPDATE SET role=EXCLUDED.role")
+            .bind(calendar_id).bind(identity.user_id).bind(&role).execute(&mut *tx).await?;
+    }
+    sqlx::query("UPDATE calendar_invitations SET status=$2,accepted_by=CASE WHEN $2='accepted' THEN $3 ELSE NULL END,accepted_at=CASE WHEN $2='accepted' THEN now() ELSE NULL END,updated_at=now() WHERE id=$1")
+        .bind(id).bind(if input.response == "accepted" { "accepted" } else { "declined" }).bind(identity.user_id).execute(&mut *tx).await?;
+    let owner_id: Uuid = sqlx::query_scalar("SELECT owner_id FROM calendars WHERE id=$1").bind(calendar_id).fetch_one(&mut *tx).await?;
+    webhooks::enqueue(&mut tx, owner_id, if input.response == "accepted" { "calendar.member_joined" } else { "calendar.invitation_declined" }, json!({"calendarId":calendar_id,"userId":identity.user_id,"email":identity.email,"role":role})).await?;
+    tx.commit().await?;
+    Ok(data_response(json!({"invitationId":id,"calendarId":calendar_id,"response":input.response})))
+}
+
+async fn respond_event_invitation(State(state): State<AppState>, headers: HeaderMap, Path(raw): Path<String>, Json(input): Json<InvitationResponse>) -> Result<Response, ApiError> {
+    let identity = require_scope(&headers, &state, "events:read").await?;
+    let id = parse_uuid(&raw, "Invalid event ID")?;
+    if !matches!(input.response.as_str(), "accepted" | "declined" | "tentative") { return Err(ApiError::bad("Response must be accepted, declined or tentative", "INVALID_INVITATION_RESPONSE")); }
+    let mut tx = state.db.begin().await?;
+    let result = sqlx::query("UPDATE event_attendees SET response=$3::attendee_status,responded_at=now() WHERE event_id=$1 AND user_id=$2 AND response IN ('needs_action','accepted','declined','tentative') RETURNING event_id")
+        .bind(id).bind(identity.user_id).bind(&input.response).fetch_optional(&mut *tx).await?;
+    if result.is_none() { return Err(ApiError::not_found("Event invitation not found for this account", "INVITATION_NOT_FOUND")); }
+    let row = sqlx::query("SELECT organizer_id,calendar_id FROM calendar_events WHERE id=$1").bind(id).fetch_one(&mut *tx).await?;
+    let organizer_id: Uuid = row.try_get("organizer_id").map_err(|_|ApiError::internal())?;
+    let calendar_id: Uuid = row.try_get("calendar_id").map_err(|_|ApiError::internal())?;
+    webhooks::enqueue(&mut tx, organizer_id, "event.attendee_responded", json!({"eventId":id,"calendarId":calendar_id,"attendeeUserId":identity.user_id,"attendeeEmail":identity.email,"response":input.response.clone()})).await?;
+    tx.commit().await?;
+    Ok(data_response(json!({"eventId":id,"response":input.response})))
+}
+
+async fn download_event_ics(State(state): State<AppState>, headers: HeaderMap, Path(raw): Path<String>) -> Result<Response, ApiError> {
+    let identity = require_scope(&headers, &state, "events:read").await?;
+    let id = parse_uuid(&raw, "Invalid event ID")?;
+    let row = sqlx::query("SELECT e.title,e.description,e.location,e.starts_at,e.ends_at,e.status,e.conference_url,e.timezone,e.all_day FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.id=$1 AND (c.owner_id=$2 OR EXISTS(SELECT 1 FROM calendar_members cm WHERE cm.calendar_id=c.id AND cm.user_id=$2) OR EXISTS(SELECT 1 FROM event_attendees a WHERE a.event_id=e.id AND a.user_id=$2 AND a.response IN ('accepted','tentative'))) ")
+        .bind(id).bind(identity.user_id).fetch_optional(&state.db).await?.ok_or_else(||ApiError::not_found("Event not found or not available to this account","EVENT_NOT_FOUND"))?;
+    let title: String = row.try_get("title").map_err(|_|ApiError::internal())?;
+    let description: Option<String> = row.try_get("description").map_err(|_|ApiError::internal())?;
+    let location: Option<String> = row.try_get("location").map_err(|_|ApiError::internal())?;
+    let start: DateTime<Utc> = row.try_get("starts_at").map_err(|_|ApiError::internal())?;
+    let end: DateTime<Utc> = row.try_get("ends_at").map_err(|_|ApiError::internal())?;
+    let url: Option<String> = row.try_get("conference_url").map_err(|_|ApiError::internal())?;
+    let all_day: bool = row.try_get("all_day").map_err(|_|ApiError::internal())?;
+    let ics_escape = |value: &str| value.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace('\n', "\\n").replace('\r', "");
+    let (start_value,end_value) = if all_day { (format!(";VALUE=DATE:{}", start.format("%Y%m%d")), format!(";VALUE=DATE:{}", (end + chrono::Duration::days(1)).format("%Y%m%d"))) } else { (format!(":{}", start.format("%Y%m%dT%H%M%SZ")), format!(":{}", end.format("%Y%m%dT%H%M%SZ"))) };
+    let mut body = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//DefComm//Calendar//EN\r\nCALSCALE:GREGORIAN\r\nBEGIN:VEVENT\r\nUID:{id}@calendar.defcomm.ng\r\nDTSTAMP:{}\r\nDTSTART{}\r\nDTEND{}\r\nSUMMARY:{}\r\n", Utc::now().format("%Y%m%dT%H%M%SZ"), start_value, end_value, ics_escape(&title));
+    if let Some(value)=description.filter(|v|!v.is_empty()) { body.push_str(&format!("DESCRIPTION:{}\r\n", ics_escape(&value))); }
+    if let Some(value)=location.filter(|v|!v.is_empty()) { body.push_str(&format!("LOCATION:{}\r\n", ics_escape(&value))); }
+    if let Some(value)=url.filter(|v|v.starts_with("https://")) { body.push_str(&format!("URL:{}\r\n", ics_escape(&value))); }
+    body.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
+    let mut response = body.into_response();
+    response.headers_mut().insert(header::CONTENT_TYPE, "text/calendar; charset=utf-8".parse().unwrap());
+    response.headers_mut().insert(header::CONTENT_DISPOSITION, format!("attachment; filename=defcomm-event-{id}.ics").parse().unwrap());
+    Ok(response)
 }
 
 // ---------- Events ----------
@@ -763,11 +849,8 @@ async fn list_events(
             "One or more calendars are not accessible",
         ));
     }
-    if visible.is_empty() {
-        return Ok(data_response(Vec::<Value>::new()));
-    }
     let values:SqlJson<Value>=sqlx::query_scalar(
-        "SELECT COALESCE(json_agg(x.event ORDER BY x.starts_at),'[]'::json) FROM (SELECT e.starts_at,json_build_object('id',e.id,'calendarId',e.calendar_id,'organizerId',e.organizer_id,'title',e.title,'description',e.description,'location',e.location,'startsAt',e.starts_at,'endsAt',e.ends_at,'timezone',e.timezone,'allDay',e.all_day,'recurrenceRule',e.recurrence_rule,'status',e.status,'visibility',e.visibility,'conferenceProvider',e.conference_provider,'conferenceUrl',e.conference_url,'meetingRoomId',e.meeting_room_id,'meetingRoomCode',e.meeting_room_code,'meetingStatus',e.meeting_status,'createdAt',e.created_at,'updatedAt',e.updated_at,'attendees',COALESCE((SELECT json_agg(json_build_object('id',a.id,'email',a.email,'name',a.name,'response',a.response,'optional',a.is_optional)) FROM event_attendees a WHERE a.event_id=e.id),'[]'::json)) AS event FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.calendar_id=ANY($1) AND e.status<>'cancelled' AND (e.visibility<>'private' OR e.organizer_id=$2 OR c.owner_id=$2) AND ($3::timestamptz IS NULL OR e.ends_at >= $3) AND ($4::timestamptz IS NULL OR e.starts_at < $4) ORDER BY e.starts_at LIMIT 2000) x"
+        "SELECT COALESCE(json_agg(x.event ORDER BY x.starts_at),'[]'::json) FROM (SELECT e.starts_at,json_build_object('id',e.id,'calendarId',e.calendar_id,'organizerId',e.organizer_id,'title',e.title,'description',e.description,'location',e.location,'startsAt',e.starts_at,'endsAt',e.ends_at,'timezone',e.timezone,'allDay',e.all_day,'recurrenceRule',e.recurrence_rule,'status',e.status,'visibility',e.visibility,'conferenceProvider',e.conference_provider,'conferenceUrl',e.conference_url,'meetingRoomId',e.meeting_room_id,'meetingRoomCode',e.meeting_room_code,'meetingStatus',e.meeting_status,'createdAt',e.created_at,'updatedAt',e.updated_at,'isInvitation',EXISTS(SELECT 1 FROM event_attendees mine WHERE mine.event_id=e.id AND mine.user_id=$2 AND mine.response IN ('accepted','tentative')),'invitationResponse',(SELECT mine.response::text FROM event_attendees mine WHERE mine.event_id=e.id AND mine.user_id=$2 LIMIT 1),'attendees',COALESCE((SELECT json_agg(json_build_object('id',a.id,'email',a.email,'name',a.name,'response',a.response,'optional',a.is_optional)) FROM event_attendees a WHERE a.event_id=e.id),'[]'::json)) AS event FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE (e.calendar_id=ANY($1) OR EXISTS(SELECT 1 FROM event_attendees mine WHERE mine.event_id=e.id AND mine.user_id=$2 AND mine.response IN ('accepted','tentative'))) AND e.status<>'cancelled' AND (e.visibility<>'private' OR e.organizer_id=$2 OR c.owner_id=$2 OR EXISTS(SELECT 1 FROM event_attendees mine WHERE mine.event_id=e.id AND mine.user_id=$2 AND mine.response IN ('accepted','tentative'))) AND ($3::timestamptz IS NULL OR e.ends_at >= $3) AND ($4::timestamptz IS NULL OR e.starts_at < $4) ORDER BY e.starts_at LIMIT 2000) x"
     ).bind(visible).bind(identity.user_id).bind(query.from).bind(query.to).fetch_one(&state.db).await?;
     Ok(data_response(values.0))
 }
@@ -804,6 +887,13 @@ async fn create_event(
         auth::user_only(&identity)?;
     }
 
+    if input.create_meet_link {
+        meet::require_active_subscription(&state, &identity).await.map_err(|failure| {
+            let status = if failure.uncertain { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::PAYMENT_REQUIRED };
+            ApiError::new(status, "MEETING_SUBSCRIPTION_REQUIRED", failure.message)
+        })?;
+    }
+
     let event_id = Uuid::new_v4();
     let mail_version = Uuid::new_v4().to_string();
     let calendar_url = format!("{}/calendar?event={event_id}", state.config.calendar_web_base_url);
@@ -836,6 +926,9 @@ async fn create_event(
             .bind(attendee.optional)
             .execute(&mut *tx).await?;
     }
+
+    sqlx::query("UPDATE event_attendees a SET user_id=u.id FROM users u WHERE a.event_id=$1 AND a.user_id IS NULL AND lower(a.email)=lower(u.email)")
+        .bind(event_id).execute(&mut *tx).await?;
 
     let invitation_payload = json!({
         "title": input.title.trim(),
@@ -1006,17 +1099,16 @@ async fn get_event(
             .ok_or_else(ApiError::internal)?,
         "Invalid calendar reference",
     )?;
-    let role = assert_calendar_role(
-        &state,
-        calendar_id,
-        identity.user_id,
-        &["owner", "editor", "viewer"],
-    )
-    .await?;
+    let role: Option<String> = sqlx::query_scalar("SELECT CASE WHEN c.owner_id=$2 THEN 'owner' ELSE cm.role::text END FROM calendars c LEFT JOIN calendar_members cm ON cm.calendar_id=c.id AND cm.user_id=$2 WHERE c.id=$1 AND (c.owner_id=$2 OR cm.user_id=$2)")
+        .bind(calendar_id).bind(identity.user_id).fetch_optional(&state.db).await?;
+    let is_attendee: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM event_attendees WHERE event_id=$1 AND user_id=$2 AND response IN ('accepted','tentative'))")
+        .bind(id).bind(identity.user_id).fetch_one(&state.db).await?;
     let organizer_id = event["organizerId"].as_str().and_then(|value| Uuid::parse_str(value).ok());
+    if role.is_none() && !is_attendee { return Err(ApiError::not_found("Event not found", "EVENT_NOT_FOUND")); }
     if event["visibility"].as_str() == Some("private")
-        && role != "owner"
+        && role.as_deref() != Some("owner")
         && organizer_id != Some(identity.user_id)
+        && !is_attendee
     {
         return Err(ApiError::not_found("Event not found", "EVENT_NOT_FOUND"));
     }
@@ -1065,7 +1157,7 @@ async fn update_event(
         }
         sqlx::query("DELETE FROM event_attendees WHERE event_id=$1").bind(id).execute(&mut *tx).await?;
         for attendee in attendees {
-            sqlx::query("INSERT INTO event_attendees(event_id,email,name,is_optional) VALUES($1,$2,$3,$4) ON CONFLICT(event_id,email) DO NOTHING")
+            sqlx::query("INSERT INTO event_attendees(event_id,email,name,is_optional,user_id) VALUES($1,$2,$3,$4,(SELECT id FROM users WHERE lower(email)=lower($2) LIMIT 1)) ON CONFLICT(event_id,email) DO NOTHING")
                 .bind(id).bind(attendee.email.trim().to_ascii_lowercase()).bind(attendee.name).bind(attendee.optional).execute(&mut *tx).await?;
         }
     }
@@ -1360,13 +1452,16 @@ const API_SCOPES: [&str; 9] = [
     "email:read",
     "email:manage",
 ];
-const WEBHOOK_EVENTS: [&str; 6] = [
+const WEBHOOK_EVENTS: [&str; 9] = [
     "calendar.created",
     "calendar.updated",
     "event.created",
     "event.updated",
     "event.cancelled",
     "event.meeting_ready",
+    "calendar.member_joined",
+    "calendar.invitation_declined",
+    "event.attendee_responded",
 ];
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
