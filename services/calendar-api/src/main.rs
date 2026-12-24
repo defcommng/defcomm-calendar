@@ -14,7 +14,7 @@ use axum::{
     routing::get,
 };
 use config::Config;
-use sqlx::{Row, postgres::PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use std::{net::SocketAddr, time::Duration};
 use tower_http::{cors::CorsLayer, limit::RequestBodyLimitLayer, trace::TraceLayer};
 
@@ -51,17 +51,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     sqlx::query("SELECT 1").execute(&db).await?;
-    // Log a safe database fingerprint so the Render SQL console can be compared
-    // with the exact database used by this API process. Never log DATABASE_URL.
-    let db_info = sqlx::query(
-        "SELECT current_database() AS database_name, current_schema()::text AS schema_name",
-    )
-    .fetch_one(&db)
-    .await?;
-    let database_name: String = db_info.try_get("database_name")?;
-    let schema_name: Option<String> = db_info.try_get("schema_name")?;
-    tracing::info!(database = %database_name, schema = ?schema_name, "Connected to Calendar PostgreSQL database");
-
     // Apply the idempotent schema steps while holding the PostgreSQL migration lock.
     let worker_mode = std::env::args().any(|arg| arg == "--worker");
     if !worker_mode {
@@ -72,51 +61,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sqlx::query("SELECT pg_advisory_xact_lock(731904221)")
             .execute(&mut *migration_tx)
             .await?;
-        for (migration_name, migration) in [
-            (
-                "001_initial.sql",
-                include_str!("../../../packages/database/migrations/001_initial.sql"),
+        for migration in [
+            include_str!("../../../packages/database/migrations/001_initial.sql"),
+            include_str!(
+                "../../../packages/database/migrations/0002_defcomm_identity_meeting_email.sql"
             ),
-            (
-                "0002_defcomm_identity_meeting_email.sql",
-                include_str!(
-                    "../../../packages/database/migrations/0002_defcomm_identity_meeting_email.sql"
-                ),
+            include_str!(
+                "../../../packages/database/migrations/0003_resend_webhook_delivery_tracking.sql"
             ),
-            (
-                "0003_resend_webhook_delivery_tracking.sql",
-                include_str!(
-                    "../../../packages/database/migrations/0003_resend_webhook_delivery_tracking.sql"
-                ),
+            include_str!(
+                "../../../packages/database/migrations/0004_email_delivery_uncertainty.sql"
             ),
-            (
-                "0004_email_delivery_uncertainty.sql",
-                include_str!(
-                    "../../../packages/database/migrations/0004_email_delivery_uncertainty.sql"
-                ),
+            include_str!(
+                "../../../packages/database/migrations/0005_remove_local_auth_storage.sql"
             ),
-            (
-                "0005_remove_local_auth_storage.sql",
-                include_str!(
-                    "../../../packages/database/migrations/0005_remove_local_auth_storage.sql"
-                ),
-            ),
-            (
-                "0006_invitations_responses.sql",
-                include_str!(
-                    "../../../packages/database/migrations/0006_invitations_responses.sql"
-                ),
-            ),
+            include_str!("../../../packages/database/migrations/0006_invitations_responses.sql"),
         ] {
-            tracing::info!(migration = migration_name, "Applying database migration");
-            if let Err(error) = sqlx::raw_sql(migration).execute(&mut *migration_tx).await {
-                tracing::error!(migration = migration_name, error = %error, "Database migration failed; transaction will roll back and API startup will stop");
-                return Err(Box::new(error));
-            }
-            tracing::info!(migration = migration_name, "Database migration applied");
+            sqlx::raw_sql(migration).execute(&mut *migration_tx).await?;
         }
         migration_tx.commit().await?;
-        tracing::info!(database = %database_name, "Calendar database migrations committed");
     }
 
     let http = reqwest::Client::builder()
@@ -181,7 +144,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = Router::new()
         .route("/health", get(routes::health))
-        .route("/health/ready", get(routes::readiness))
         .route("/v1", get(routes::api_info))
         .merge(routes::api_router())
         .fallback(routes::not_found)

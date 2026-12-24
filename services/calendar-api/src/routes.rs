@@ -58,66 +58,6 @@ pub async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         json!({"status":"ok","service":"defcomm-calendar-api","runtime":"rust","timestamp":Utc::now()}),
     ))
 }
-
-/// Deployment readiness check against the same PgPool used by API handlers.
-/// This intentionally checks the invitation migration, not merely connectivity.
-pub async fn readiness(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let schema = sqlx::query(
-        "SELECT
-            to_regclass('calendar_invitations') IS NOT NULL AS has_calendar_invitations,
-            EXISTS (
-                SELECT 1 FROM pg_attribute
-                WHERE attrelid = to_regclass('event_attendees')
-                  AND attname = 'responded_at'
-                  AND attnum > 0
-                  AND NOT attisdropped
-            ) AS has_responded_at,
-            EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = to_regclass('email_outbox')
-                  AND conname = 'email_outbox_template_key_check'
-                  AND pg_get_constraintdef(oid) ILIKE '%calendar_invitation%'
-            ) AS allows_calendar_invitation_email",
-    )
-    .fetch_one(&state.db)
-    .await?;
-
-    let has_calendar_invitations: bool = schema
-        .try_get("has_calendar_invitations")
-        .map_err(|_| ApiError::internal())?;
-    let has_responded_at: bool = schema
-        .try_get("has_responded_at")
-        .map_err(|_| ApiError::internal())?;
-    let allows_calendar_invitation_email: bool = schema
-        .try_get("allows_calendar_invitation_email")
-        .map_err(|_| ApiError::internal())?;
-
-    if !(has_calendar_invitations && has_responded_at && allows_calendar_invitation_email) {
-        tracing::error!(
-            has_calendar_invitations = has_calendar_invitations,
-            has_responded_at = has_responded_at,
-            allows_calendar_invitation_email = allows_calendar_invitation_email,
-            "Database schema is not ready for calendar invitations"
-        );
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "DATABASE_SCHEMA_NOT_READY",
-            "The Calendar database is connected, but the required invitation migration is missing.",
-        ));
-    }
-
-    Ok(Json(json!({
-        "status": "ready",
-        "service": "defcomm-calendar-api",
-        "database": "connected",
-        "migrations": {
-            "calendar_invitations": true,
-            "event_attendees_responded_at": true,
-            "calendar_invitation_email_template": true
-        },
-        "timestamp": Utc::now()
-    })))
-}
 pub async fn api_info(State(state): State<AppState>) -> Json<Value> {
     let origin = state
         .config

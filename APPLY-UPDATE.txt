@@ -1,28 +1,29 @@
-DEFComm Calendar — Render database readiness patch
+DefComm Calendar invitations, event responses, meeting entitlement and mobile update
 
-WHAT THIS CHANGES
-- Adds GET /health/ready. It checks the database connection used by the running API and verifies all three schema requirements from migration 0006.
-- Logs the PostgreSQL database name and schema at API startup (never the DATABASE_URL or credentials), plus each migration start/success/failure.
-- Updates GitHub Actions to wait for the API deployment and fail unless /health/ready returns HTTP 200.
+Apply
+1. Extract this archive into the root of the DefComm Calendar repository.
+2. Allow the included files to overwrite existing files.
+3. Review `git diff --check` and `git status`.
+4. Build/test the Rust API and web app before pushing.
+5. Push the commit to the branch connected to your Render Blueprint. Render will rebuild the API and web services.
 
-APPLY
-1. Back up the current branch, then extract this ZIP into the repository root, preserving paths and allowing these three files to be replaced:
-   .github/workflows/ci-cd.yml
-   services/calendar-api/src/main.rs
-   services/calendar-api/src/routes.rs
-2. In GitHub repository Settings -> Secrets and variables -> Actions -> New repository secret, add:
-   Name: RENDER_API_BASE_URL
-   Value: https://defcomm-calendar-api.onrender.com
-   Use the exact origin of your Render API service, with no path or trailing slash.
-   Keep the existing RENDER_API_DEPLOY_HOOK_URL and RENDER_WEB_DEPLOY_HOOK_URL secrets.
-3. Review `git diff --check`, build and test locally, then commit and push to main.
-4. Open the GitHub Actions run. After Render accepts the API deploy request, the workflow polls `/health/ready`. It only proceeds to trigger the web deploy after the API reports the required migration schema is present. A failed check now fails the workflow.
+Database
+- The API startup migration list now includes `0006_invitations_responses.sql`.
+- The migration is additive: it adds calendar invitation records, attendee response timestamps/indexes, and allows the new calendar invitation email template.
+- Do not manually rerun or delete earlier migrations. Keep a database backup before deploying schema changes.
 
-SECURITY / OPERATIONS
-- This does not require putting DATABASE_URL in GitHub Secrets. The readiness endpoint queries the API's own live PgPool, so it checks the database selected by the API service environment.
-- The endpoint returns only readiness booleans and does not reveal database credentials or connection strings.
-- Do not delete/recreate the Render database or rotate SESSION_ENCRYPTION_KEY / WEBHOOK_ENCRYPTION_KEY to address this issue.
-- The existing /health endpoint is unchanged; /health/ready is the deployment gate.
+Render settings
+- Keep the existing SESSION_ENCRYPTION_KEY and WEBHOOK_ENCRYPTION_KEY unchanged. Rotating the session key invalidates existing sessions.
+- MAIL_ENABLED must be true and RESEND_API_KEY configured/verified for invitation emails to send. The existing in-process worker setting on Render QA must remain enabled for email delivery.
+- MEETING_CREATION_ENABLED must be true only when intentionally testing real DefComm Meeting room creation. Calendar now checks the user's subscription through the Meeting Server before saving an event with a meeting link. An unexpired trial, active subscription, or active past-due grace period qualifies; the Meeting Server still enforces entitlement again when creating the room.
 
-VALIDATION LIMIT
-Rust/Cargo is not installed in the source-inspection environment, so a Cargo build was not run here. The change has been checked structurally against the current source and should be compiled by the existing CI validation job before deployment.
+Implemented
+- Invite people to shared calendars, including people who have not signed up yet. The recipient must sign in with the exact invited DefComm email and accept before membership is granted.
+- Event invitations are linked to a verified DefComm account by normalized email at sign-in. Recipients can accept, decline or tentatively accept. Accepted/tentative events appear in their own calendar feed.
+- Calendar sharing and event invitation panels; invitation deep links preserve their destination through sign-in.
+- Per-event iCalendar (.ics), Google Calendar and Outlook add-to-calendar links.
+- Mobile navigation drawer and responsive calendar layout.
+- New webhook events: calendar.member_joined, calendar.invitation_declined, event.attendee_responded.
+
+Validation note
+The web TypeScript/TSX files were syntax-transpiled and the OpenAPI YAML parsed successfully. A Rust Cargo build and live Render integration test were not run in this environment; run the project's checks before deployment.
