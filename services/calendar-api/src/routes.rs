@@ -58,6 +58,76 @@ pub async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         json!({"status":"ok","service":"defcomm-calendar-api","runtime":"rust","timestamp":Utc::now()}),
     ))
 }
+
+/// Readiness endpoint used by deployment automation. It checks the same
+/// PostgreSQL pool used by application requests and verifies the invitation
+/// migration objects required by the deployed web application.
+pub async fn health_ready(State(state): State<AppState>) -> Response {
+    let checks = sqlx::query_as::<_, (bool, bool, bool)>(
+        r#"
+        SELECT
+            to_regclass('public.calendar_invitations') IS NOT NULL,
+            EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'event_attendees'
+                  AND column_name = 'responded_at'
+            ),
+            EXISTS (
+                SELECT 1
+                FROM pg_constraint
+                WHERE conrelid = to_regclass('public.email_outbox')
+                  AND conname = 'email_outbox_template_key_check'
+                  AND pg_get_constraintdef(oid) ILIKE '%calendar_invitation%'
+            )
+        "#,
+    )
+    .fetch_one(&state.db)
+    .await;
+
+    match checks {
+        Ok((has_calendar_invitations, has_responded_at, allows_calendar_invitation_email)) => {
+            let ready =
+                has_calendar_invitations && has_responded_at && allows_calendar_invitation_email;
+            let status = if ready {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            (
+                status,
+                Json(json!({
+                    "status": if ready { "ready" } else { "not_ready" },
+                    "service": "defcomm-calendar-api",
+                    "runtime": "rust",
+                    "checks": {
+                        "database_connected": true,
+                        "calendar_invitations_table": has_calendar_invitations,
+                        "event_attendees_responded_at": has_responded_at,
+                        "email_outbox_calendar_invitation_template": allows_calendar_invitation_email
+                    },
+                    "timestamp": Utc::now()
+                })),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "API readiness database check failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": "not_ready",
+                    "service": "defcomm-calendar-api",
+                    "runtime": "rust",
+                    "checks": { "database_connected": false },
+                    "timestamp": Utc::now()
+                })),
+            )
+                .into_response()
+        }
+    }
+}
 pub async fn api_info(State(state): State<AppState>) -> Json<Value> {
     let origin = state
         .config

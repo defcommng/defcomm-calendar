@@ -143,6 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let app = Router::new()
+        .route("/health/ready", get(routes::health_ready))
         .route("/health", get(routes::health))
         .route("/v1", get(routes::api_info))
         .merge(routes::api_router())
